@@ -9,6 +9,7 @@
 #include <JavaScriptCore/JSCJSValueInlines.h>
 #include <JavaScriptCore/ObjectConstructor.h>
 #include <JavaScriptCore/VMTrapsInlines.h>
+#include <wtf/Scope.h>
 #include <wtf/text/WTFString.h>
 #include <bun-uws/src/App.h>
 
@@ -171,75 +172,6 @@ void JSNodeHTTPServerSocket::detachParser(bool restOfReadTaken)
 }
 
 template<bool SSL>
-static std::string* requestTrailersFor(us_socket_t* socket)
-{
-    /* A JSNodeHTTPServerSocket only exists for node:http compat connections,
-     * whose ext block is the derived NodeHttpResponseData (HttpContext::onOpen). */
-    auto* httpResponseData = (uWS::NodeHttpResponseData<SSL>*)us_socket_ext(socket);
-    return &httpResponseData->nodeHttpRequestTrailers;
-}
-
-/* Copied and cleared by NodeHTTPResponse at the request's body fin, still inside the
- * parser, so a pipelined request cannot overwrite or inherit another's trailers. */
-extern "C" size_t Bun__NodeHTTP__requestTrailerBytes(bool is_ssl, us_socket_t* socket, const char** out)
-{
-    *out = nullptr;
-    if (!socket || us_socket_is_closed(socket)) {
-        return 0;
-    }
-    std::string* trailers = is_ssl ? requestTrailersFor<true>(socket) : requestTrailersFor<false>(socket);
-    *out = trailers->data();
-    return trailers->size();
-}
-
-extern "C" void Bun__NodeHTTP__clearRequestTrailerBytes(bool is_ssl, us_socket_t* socket)
-{
-    std::string().swap(is_ssl ? *requestTrailersFor<true>(socket) : *requestTrailersFor<false>(socket));
-}
-
-/* Parse a raw trailer section into a flat [name, value, ...] JSArray, or
- * jsUndefined() when it contains no fields. */
-extern "C" JSC::EncodedJSValue Bun__NodeHTTP__parseRequestTrailers(JSC::JSGlobalObject* globalObject, const char* data, size_t length, bool useInsecureHTTPParser)
-{
-    auto& vm = globalObject->vm();
-    auto scope = DECLARE_THROW_SCOPE(vm);
-
-    /* parseTrailerFields post-pads the section in place, so it needs an owned copy. */
-    std::string section(data, length);
-
-    /* Parse with the same field-line primitives the request-header parser uses
-     * (uWS::HttpParser::consumeFieldName / tryConsumeFieldValue / OWS-trim). */
-    std::pair<std::string_view, std::string_view> fields[uWS::HttpParser::MAX_TRAILER_FIELDS];
-    unsigned count = uWS::HttpParser::parseTrailerFields(section, fields, useInsecureHTTPParser);
-    if (count == 0) {
-        return JSC::JSValue::encode(JSC::jsUndefined());
-    }
-
-    JSC::JSArray* array = JSC::constructEmptyArray(globalObject, nullptr, count * 2);
-    RETURN_IF_EXCEPTION(scope, {});
-
-    unsigned index = 0;
-    for (unsigned i = 0; i < count; i++) {
-        // HTTP/1.1 obs-text bytes (0x80-0xFF) are valid header content (RFC 9110 §5.5); preserve
-        // them 1:1 as Latin-1 like Node's req.rawTrailers (OneByteString) and like NodeHTTP.cpp's
-        // rawHeaders construction. UTF-8 decoding would corrupt them to U+FFFD.
-        std::span<Latin1Character> nameData;
-        auto nameString = WTF::String::createUninitialized(fields[i].first.size(), nameData);
-        if (!fields[i].first.empty())
-            memcpy(nameData.data(), fields[i].first.data(), fields[i].first.size());
-        array->putDirectIndex(globalObject, index++, JSC::jsString(vm, nameString));
-        RETURN_IF_EXCEPTION(scope, {});
-        std::span<Latin1Character> valueData;
-        auto valueString = WTF::String::createUninitialized(fields[i].second.size(), valueData);
-        if (!fields[i].second.empty())
-            memcpy(valueData.data(), fields[i].second.data(), fields[i].second.size());
-        array->putDirectIndex(globalObject, index++, JSC::jsString(vm, valueString));
-        RETURN_IF_EXCEPTION(scope, {});
-    }
-    return JSC::JSValue::encode(array);
-}
-
-template<bool SSL>
 static void setResponseTrailers(us_socket_t* socket, std::string_view trailers)
 {
     auto* httpResponseData = reinterpret_cast<uWS::NodeHttpResponseData<SSL>*>(us_socket_ext(socket));
@@ -306,6 +238,10 @@ void JSNodeHTTPServerSocket::halfClose()
     }
 #endif
     us_socket_shutdown(socket);
+    // No writable event follows.
+    if (!us_socket_is_closed(socket)) {
+        is_ssl ? reinterpret_cast<uWS::HttpResponse<true>*>(socket)->endFloodPauseIfDrained() : reinterpret_cast<uWS::HttpResponse<false>*>(socket)->endFloodPauseIfDrained();
+    }
 #ifdef LIBUS_USE_KQUEUE
     // After the shutdown, so that a W -> R|W -> R step does not delete the one-shot EVFILT_WRITE, which delivers EV_EOF on SHUT_WR.
     if (cycleReads && !us_socket_is_closed(socket)) {
@@ -738,10 +674,11 @@ extern "C" NEVER_INLINE uint64_t Bun__NodeHTTPServerSocket__bytesRead(us_socket_
 template<bool SSL>
 static void handOverToSocketHandle(us_socket_t* socket, void* handle, bool restOfReadTaken, uint64_t responseBytesWritten)
 {
-    auto* contextData = uWS::HttpContext<SSL>::getSocketContextDataS(socket);
+    if (restOfReadTaken) {
+        uWS::HttpContext<SSL>::getSocketContextDataS(socket)->markRestOfReadTaken(socket);
+    }
     auto left = reinterpret_cast<uWS::HttpResponse<SSL>*>(socket)->leaveHttp();
     Bun__NodeHTTPSocket__leaveHttp(handle, SSL, socket, left.backpressure.data(), left.backpressure.length(), left.readsPaused, left.bytesRead, responseBytesWritten);
-    contextData->socketLeft(socket, socket, restOfReadTaken);
 }
 
 bool JSNodeHTTPServerSocket::leaveHttp(bool restOfReadTaken)
@@ -775,32 +712,26 @@ bool JSNodeHTTPServerSocket::leaveHttp(bool restOfReadTaken)
 
 // The WebSocket's close handler runs right behind this, and ws.ts has to hear it before the socket's 'close'.
 template<bool SSL>
-static void onAdoptedWebSocketClosed(void* handle, us_socket_t* socket, int, bool)
+static void onAdoptedWebSocketClosed(void* handle, us_socket_t* socket)
 {
     Bun__NodeHTTPSocket__forgetWebSocket(handle, SSL, reinterpret_cast<uWS::AsyncSocket<SSL>*>(socket)->hasFullyDrained() && !us_socket_ssl_spill_dropped(socket));
     auto* globalObject = Bun__NodeHTTPSocket__globalObject(handle, SSL);
     auto* context = globalObject->scriptExecutionContext();
+    auto closeSilently = makeScopeExit([handle] { Bun__NodeHTTPSocket__onClose(handle, SSL, 0, false); });
     if (!context || globalObject->isShuttingDown()) {
-        Bun__NodeHTTPSocket__onClose(handle, SSL, 0, false);
         return;
     }
-    context->postTask([handle](ScriptExecutionContext& context) {
+    context->postTask([handle, ifUnrun = WTF::move(closeSilently)](ScriptExecutionContext& context) mutable {
+        ifUnrun.release();
         auto* globalObject = defaultGlobalObject(context.globalObject());
         Bun__NodeHTTPSocket__onClose(handle, SSL, 0, globalObject->scriptExecutionStatus(globalObject, globalObject) == ScriptExecutionStatus::Running);
     });
 }
 
-template<bool SSL>
-static us_socket_t* adoptIntoWebSocket(us_socket_t* socket, void* webSocketContext, void* userData, std::string_view handshake, const uWS::PerMessageDeflateParams* deflateParams, void* handle)
-{
-    return reinterpret_cast<uWS::WebSocketContext<SSL, true, void*>*>(webSocketContext)->adoptSocket(socket, sizeof(uWS::HttpResponseData<SSL, true>), std::move(userData), handshake, deflateParams != nullptr, deflateParams ? uWS::compressOptionsFor(*deflateParams) : uWS::CompressOptions::DISABLED, handle, onAdoptedWebSocketClosed<SSL>);
-}
-
 // `socket` left HTTP for `handle` (leaveHttp() above), so its block still has the size of a node:http connection's.
-extern "C" us_socket_t* Bun__NodeHTTPSocket__adoptIntoWebSocket(bool ssl, us_socket_t* socket, void* webSocketContext, void* userData, const char* handshake, size_t handshakeLength, const uWS::PerMessageDeflateParams* deflateParams, void* handle)
+extern "C" void Bun__NodeHTTPSocket__prepareForWebSocket(bool ssl, us_socket_t* socket, void* handle)
 {
-    std::string_view head(handshake, handshakeLength);
-    return ssl ? adoptIntoWebSocket<true>(socket, webSocketContext, userData, head, deflateParams, handle) : adoptIntoWebSocket<false>(socket, webSocketContext, userData, head, deflateParams, handle);
+    new (us_socket_ext(socket)) uWS::UpgradedSocketData { {}, handle, ssl ? onAdoptedWebSocketClosed<true> : onAdoptedWebSocketClosed<false> };
 }
 
 static JSNodeHTTPServerSocket* openServerSocket(us_socket_t* socket, bool ssl)
@@ -851,6 +782,10 @@ static bool closeBehindPendingShutdown(us_socket_t* socket)
     auto* httpResponseData = reinterpret_cast<uWS::HttpResponseData<SSL>*>(us_socket_ext(socket));
     if (!(httpResponseData->state & uWS::HttpResponseData<SSL>::HTTP_NODE_SHUTDOWN_AFTER_DRAIN) || !reinterpret_cast<uWS::AsyncSocket<SSL>*>(socket)->hasFullyDrained()) {
         return false;
+    }
+    if (httpResponseData->state & uWS::HttpResponseData<SSL>::HTTP_NODE_HALF_CLOSED) {
+        // That writable event is over, and it was the last.
+        return us_socket_ssl_close_waits_for_spill(socket);
     }
     httpResponseData->state &= ~uWS::HttpResponseData<SSL>::HTTP_NODE_SHUTDOWN_AFTER_DRAIN;
     httpResponseData->state |= uWS::HttpResponseData<SSL>::HTTP_NODE_CLOSE_AFTER_DRAIN;
@@ -923,7 +858,7 @@ void JSNodeHTTPServerSocket::onReadParsed()
 }
 
 // Every read restarts the socket's inactivity timer, and no listener hears of this one.
-void JSNodeHTTPServerSocket::onPartialHead()
+void JSNodeHTTPServerSocket::onUnheardRead()
 {
     auto* globalObject = defaultGlobalObject(this->globalObject());
     auto* duplex = m_duplex.get();

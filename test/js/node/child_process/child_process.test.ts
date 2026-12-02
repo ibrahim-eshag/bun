@@ -302,7 +302,8 @@ describe("fork() IPC", () => {
     const shared = `
       const fs = require("node:fs");
       const log = line => fs.writeSync(1, line + "\\n");
-      const waitFor = file => { while (!fs.existsSync(file)); };
+      const deadline = Date.now() + 120_000;
+      const waitFor = file => { while (!fs.existsSync(file)) if (Date.now() > deadline) throw new Error("gave up waiting for " + file); };
       const callback = name => err => log(name + ": " + (err && [err.message, err.code, err.errno, err.syscall].join(", ")));`;
     const parent = (send: string, listensForErrors = true) => `${shared}
       const child = require("node:child_process").fork(__dirname + "/child.js");
@@ -389,11 +390,12 @@ describe("fork() IPC", () => {
       });
     });
 
-    it.concurrent("calls the callback of a message that was partly written, once", async () => {
+    it.concurrent("reports no error for the messages that wait for room in the channel, like Node", async () => {
       const files = {
         "parent.js": parent(`
           child.send(Buffer.alloc(8 << 20, "x").toString(), callback("large"));
           child.send("small", callback("small"));
+          child.send("without a callback");
           fs.writeFileSync("go", "");`),
         // Reads nothing more, and exits once the large message is stuck in the channel.
         "child.js": `${shared}
@@ -405,7 +407,47 @@ describe("fork() IPC", () => {
           process.send("ready");`,
       };
       expect(await run(files)).toEqual({
-        stdout: ["sent", `large: ${EPIPE}`, `small: ${EPIPE}`, "disconnect", "exit 0"],
+        stdout: ["sent", "large: null", "small: null", "disconnect", "exit 0"],
+        stderr: "",
+        exitCode: 0,
+      });
+    });
+
+    it.concurrent("reports no error for a message that arrived ahead of one that did not", async () => {
+      const files = {
+        "parent.js": parent(`
+          child.send(Buffer.alloc(4 << 20, "x").toString(), callback("first"));
+          child.send("arrives", callback("arrives"));
+          child.send(Buffer.alloc(8 << 20, "x").toString(), callback("last"));`),
+        "child.js": `${shared}
+          process.on("message", message => {
+            if (message === "leave") fs.writeFileSync("left", "");
+            if (message === "arrives") process.exit(0);
+          });
+          process.send("ready");`,
+      };
+      expect(await run(files)).toEqual({
+        stdout: ["sent", "first: null", "arrives: null", "last: null", "disconnect", "exit 0"],
+        stderr: "",
+        exitCode: 0,
+      });
+    });
+
+    it.concurrent.each([
+      ["a message", `child.send("late", callback("late"));`, `late: ${EPIPE}`],
+      ["a handle", `child.send("late", server, callback("late"));`, "late: null"],
+    ])("still delivers what the other end sent last, after %s", async (_, send, answer) => {
+      const files = {
+        "parent.js": `
+          const server = require("node:net").createServer().listen(0, "127.0.0.1", () => {
+            ${parent(`child.on("message", message => log(message)); ${send}`)}
+            child.on("close", () => server.close());
+          });`,
+        "child.js": `${closes} process.prependOnceListener("message", () => process.send("last words"));`,
+      };
+      const { stdout, stderr, exitCode } = await run(files);
+      expect({ stdout: stdout.sort(), stderr, exitCode }).toEqual({
+        stdout: ["disconnect", "exit 0", "last words", answer, "sent"],
         stderr: "",
         exitCode: 0,
       });
@@ -505,6 +547,22 @@ describe("fork() IPC", () => {
         exitCode: 0,
       });
     });
+
+    it.concurrent.each(["json", "advanced"])(
+      "calls the callback of the process.send() that opens the channel: %s",
+      async serialization => {
+        const files = {
+          "parent.js": `
+            const child = require("node:child_process").fork(__dirname + "/child.js", { serialization: "${serialization}" });
+            child.once("disconnect", () => require("node:fs").writeFileSync("left", ""));
+            child.disconnect();`,
+          "child.js": `${shared}
+            waitFor("left");
+            process.send("first", callback("first"));`,
+        };
+        expect(await run(files)).toEqual({ stdout: [`first: ${EPIPE}`], stderr: "", exitCode: 0 });
+      },
+    );
   });
 });
 
@@ -1380,7 +1438,7 @@ describe("execFileSync()", () => {
 
   // chcp.com is a PE executable with a .com extension and no .exe sibling.
   // child_process always passes an env object, so the lookup runs in Bun's
-  // which, not libuv's, and it has to accept the extension as spelled. A PE
+  // which, and it has to accept the extension as spelled. A PE
   // named by path runs whatever its extension, as CreateProcessW only reads
   // the file header.
   it.if(isWindows)("runs a .com executable by absolute path or bare name", () => {
@@ -1668,7 +1726,7 @@ it.if(isLinux)("spawn still works with more than 10240 fds open", async () => {
 // GC'd, finalize_streams does not close the fd a second time (EBADF, or
 // worse, closing a reused fd number). Before the fix, Fd::close()'s
 // debug_assert!(err.is_none()) panicked under debug_assertions builds.
-it.skipIf(isWindows)("extra stdio pipes are not double-closed on GC", async () => {
+it("extra stdio pipes are not double-closed on GC", async () => {
   // Run in a subprocess so GC/finalize timing is isolated from the test
   // runner's own state, and so the assert abort surfaces as a non-zero
   // exit rather than taking the whole test runner down.
@@ -1707,7 +1765,7 @@ it.skipIf(isWindows)("extra stdio pipes are not double-closed on GC", async () =
 
 // Windows: the extra "pipe" slots are HANDLE values that child_process wraps
 // in net.Sockets (net.connect({fd})); each socket closes its handle. The
-// Subprocess used to keep its own uv_pipe_t on the same HANDLE and close the
+// Subprocess used to keep its own pipe on the same HANDLE and close the
 // value again when it was GC'd. Windows reuses a closed handle value at once,
 // so that second close destroyed whatever owned the value by then (here the
 // files opened right after the sockets closed, in the crash reports a worker
@@ -1987,7 +2045,7 @@ it.skipIf(!isPosix)("emits 'close' when an unread stdio pipe closed without any 
 
 // child.stdout.pause() must stop the native reader so the kernel pipe fills
 // and the child blocks on write. Previously, once the stream had flowed even
-// once the native FileReader kept the poll armed (or uv_read_start active on
+// once the native FileReader kept the poll armed (or a read pending on
 // Windows) regardless of JS state, so the child wrote its entire output into
 // the parent's heap and 'data' kept firing after #handleOnExit resumed it.
 it("child.stdout.pause() after flowing stops native reads and blocks the child", async () => {

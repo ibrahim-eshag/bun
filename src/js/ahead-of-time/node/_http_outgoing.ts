@@ -138,7 +138,7 @@ const kBytesWritten: typeof http.kBytesWritten = http.kBytesWritten;
 const kEndCallbacks = Symbol("kEndCallbacks");
 const kLenientValidation: typeof http.kLenientValidation = http.kLenientValidation;
 
-const nop = () => {};
+const nop: typeof http.nop = http.nop;
 
 // isCookieField performs a case-insensitive comparison of a provided string
 // against the word "cookie." As of V8 6.6 this is faster than handrolling or
@@ -1573,13 +1573,14 @@ function pushRenderedHeader(
   name: string,
   value: $Node.HttpHeaderValue,
 ): void {
+  name = String(name);
   if ($isArray(value)) {
     const valueLength = value.length;
     if (
       valueLength >= 2 &&
       (key === "cookie" || (message[kUniqueHeaders] != null && message[kUniqueHeaders].$has(key)))
     ) {
-      flat.push(name, value.join("; "));
+      flat.push(name, String(value.join("; ")));
     } else {
       for (let i = 0; i < valueLength; i++) {
         flat.push(name, String(value[i]));

@@ -1070,8 +1070,6 @@ declare namespace $Bindgen {
   interface FileInternalReadableStreamSource {
     updateRef(ref: boolean): void;
     setFlowing(flowing: boolean): void;
-    /** `undefined`, or the system error. */
-    setRawMode(enabled: boolean): Error | undefined;
   }
 
   // src/runtime/api/bun/subprocess.rs. What `Bun.spawn` answers; native code hands it to builtins as an opaque owner.
@@ -2128,6 +2126,7 @@ declare namespace $Bindgen {
       outputOffset: number,
       outputLength: number,
     ): void;
+    /** Returns the bytes left in the input that `writeResult` cannot count. The callback of `write()` is called with them. */
     writeSync(
       flush: number,
       input: $Node.AnyView | null,
@@ -2136,7 +2135,7 @@ declare namespace $Bindgen {
       output: $Node.AnyView,
       outputOffset: number,
       outputLength: number,
-    ): void;
+    ): number | undefined;
     params(level: number, strategy: number): void;
     reset(): void;
     close(): void;
@@ -2149,19 +2148,24 @@ declare namespace $Bindgen {
       memLevel: number,
       strategy: number,
       writeResult: Uint32Array,
-      writeCallback: () => void,
+      writeCallback: (uncounted?: number) => void,
       dictionary: $Node.AnyView | undefined,
     ): void;
   }
   interface NativeBrotli extends CompressionStream {
-    init(params: Uint32Array, writeResult: Uint32Array, writeCallback: () => void, dictionary?: $Node.AnyView): boolean;
+    init(
+      params: Uint32Array,
+      writeResult: Uint32Array,
+      writeCallback: (uncounted?: number) => void,
+      dictionary?: $Node.AnyView,
+    ): boolean;
   }
   interface NativeZstd extends CompressionStream {
     init(
       params: Uint32Array,
       pledgedSourceSize: number | undefined,
       writeResult: Uint32Array,
-      writeCallback: () => void,
+      writeCallback: (uncounted?: number) => void,
       dictionary?: $Node.AnyView,
     ): void;
   }

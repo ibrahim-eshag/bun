@@ -44,12 +44,12 @@ unsafe extern "C" {
         port: c_int,
         flags: c_int,
         err: *mut c_int,
-        on_data: extern "C" fn(*mut udp::Socket, *mut udp::PacketBuffer, c_int),
+        on_data: extern "C" fn(*mut udp::Socket, &udp::PacketBuffer, c_int),
         on_recv_error: extern "C" fn(*mut udp::Socket, c_int, c_int),
     ) -> *mut Udp;
     safe fn us_quic_udp_owner(udp: &Udp) -> *mut c_void;
     safe fn us_quic_udp_socket(udp: &Udp) -> *mut udp::Socket;
-    safe fn us_quic_udp_local(udp: &Udp) -> *const c_void;
+    safe fn us_quic_udp_local(udp: &Udp) -> &udp::sockaddr_storage;
     fn us_quic_udp_count_sent(udp: *mut Udp, packets: *mut u64, bytes: *mut u64);
     fn us_quic_udp_connect(
         udp: *mut Udp,
@@ -117,13 +117,13 @@ impl Driver {
     }
 
     /// Binds a UDP socket to the NUL-terminated `host`. Its user data is the returned `Udp`. Null on failure, with the errno in `err`.
-    pub unsafe fn create_udp(
+    pub unsafe fn create_udp<H: Fn(*mut udp::Socket, udp::Packets<'_>) + Copy + 'static>(
         &self,
         host: *const c_char,
         port: u16,
         flags: c_int,
         err: &mut c_int,
-        on_data: extern "C" fn(*mut udp::Socket, *mut udp::PacketBuffer, c_int),
+        _on_data: H,
         on_recv_error: extern "C" fn(*mut udp::Socket, c_int, c_int),
     ) -> *mut Udp {
         // SAFETY: caller contract. `err` is a valid out-param.
@@ -134,7 +134,7 @@ impl Driver {
                 c_int::from(port),
                 flags,
                 err,
-                on_data,
+                udp::on_data::<H>,
                 on_recv_error,
             )
         }
@@ -153,8 +153,8 @@ impl Udp {
     }
 
     /// The bound `sockaddr`, which is the `sa_local` of every `lsquic_engine_packet_in` call for this socket.
-    pub fn local(&self) -> *const c_void {
-        us_quic_udp_local(self)
+    pub fn local(&self) -> udp::sockaddr_storage {
+        *us_quic_udp_local(self)
     }
 
     /// Adds every datagram this socket sends to the two counters, which must stay valid until `Driver::close`.

@@ -3,7 +3,7 @@ import { spawn } from "bun";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import crypto from "crypto";
 import { EventEmitter, once } from "events";
-import { bunEnv, bunExe, tls as serverIdentity, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, tls as serverIdentity, tempDir } from "harness";
 import { createServer, request } from "http";
 import https from "https";
 import { HttpsProxyAgent } from "https-proxy-agent";
@@ -1454,6 +1454,48 @@ describe("handleUpgrade on a node:http upgrade socket", () => {
     );
     expect(connections).toHaveLength(1);
   });
+
+  it.skipIf(!isASAN)("frees the socket when its Worker exits right after terminate()", async () => {
+    using dir = tempDir("ws-worker-exit", {
+      "index.mjs": `
+        import { once } from "events";
+        import http from "http";
+        import { Worker, isMainThread, parentPort } from "worker_threads";
+        import { WebSocketServer } from "ws";
+        if (isMainThread) {
+          const worker = new Worker(import.meta.filename);
+          const [port] = await once(worker, "message");
+          const client = new WebSocket("ws://127.0.0.1:" + port);
+          client.onopen = () => client.send("x");
+          console.log(...(await once(worker, "exit")));
+        } else {
+          const server = http.createServer();
+          new WebSocketServer({ server }).on("connection", ws => {
+            ws.on("message", () => {
+              ws.terminate();
+              process.exit(7);
+            });
+          });
+          await once(server.listen(0, "127.0.0.1"), "listening");
+          parentPort.postMessage(server.address().port);
+        }
+      `,
+    });
+    await using proc = spawn({
+      cmd: [bunExe(), "index.mjs"],
+      cwd: String(dir),
+      env: {
+        ...bunEnv,
+        BUN_DESTRUCT_VM_ON_EXIT: "1",
+        ASAN_OPTIONS: [bunEnv.ASAN_OPTIONS, "detect_leaks=1"].filter(Boolean).join(":"),
+        LSAN_OPTIONS: `print_suppressions=0:suppressions=${path.join(import.meta.dir, "../../../leaksan.supp")}`,
+      },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "7\n", stderr: "", exitCode: 0 });
+  });
 });
 
 describe("module loading", () => {
@@ -1974,6 +2016,42 @@ describe("client TLS options", () => {
         pfx: await connect({ pfx, passphrase: "sample" }),
         both: await connect({ pfx, passphrase: "sample", checkServerIdentity: () => new Error("pinned") }),
       }).toEqual({ checkServerIdentity: anonymous, pfx: identified, both: "refused" });
+    });
+
+    it("wraps the `tls` option without the functions of `Object` that a program replaced", async () => {
+      using server = await serve(agent1);
+      class Options {
+        #ca = ca1;
+        checkServerIdentity = () => undefined;
+        rejectUnauthorized = true;
+        get ca() {
+          return this.#ca;
+        }
+      }
+      const tls = new Options();
+      // No module loads while the functions are replaced.
+      expect(await dial(server.url, { tls })).toEqual(anonymous);
+      const names = ["getOwnPropertyNames", "getOwnPropertyDescriptor", "defineProperty"];
+      const originals = names.map(name => Object[name]);
+      const called = new Set<string>();
+      let outcome;
+      try {
+        names.forEach((name, i) => {
+          Object[name] = (object, ...rest) => {
+            if (object instanceof Options) called.add(name);
+            return originals[i](object, ...rest);
+          };
+        });
+        originals[2](Object.prototype, "get", {
+          configurable: true,
+          get: () => void called.add("Object.prototype.get"),
+        });
+        outcome = dial(server.url, { tls });
+      } finally {
+        delete (Object.prototype as any).get;
+        names.forEach((name, i) => (Object[name] = originals[i]));
+      }
+      expect({ called: [...called], outcome: await outcome }).toEqual({ called: [], outcome: anonymous });
     });
 
     it("an own `pfx` in the `tls` option keeps the inherited options", async () => {

@@ -7,6 +7,7 @@
     // wrapper is `unsafe fn` or not.
     clippy::not_unsafe_ptr_arg_deref
 )]
+#![feature(arbitrary_self_types)]
 #![warn(unused_must_use)]
 //! Low-level FFI bindings for uSockets / uWebSockets as used by Bun.
 //!
@@ -134,34 +135,14 @@ impl create_bun_socket_error_t {
     }
 }
 
-/// WebSocket frame opcode (`uWS::OpCode`).
-///
-/// Spec is `enum(i32) { ..., _ }` — non-exhaustive, so any `i32` from C++ is a
-/// valid bit pattern. This type crosses the FFI boundary *into* Rust via
-/// `uws_websocket_message_handler`, so it must not be an exhaustive
-/// `#[repr(i32)]` enum (an out-of-range discriminant would be instant UB).
-#[repr(transparent)]
-#[derive(Clone, Copy, Eq, PartialEq, Debug)]
-pub struct Opcode(pub i32);
+pub use bun_websocket::frame::Opcode;
 
-impl Opcode {
-    pub const Text: Opcode = Opcode(1);
-    pub const Binary: Opcode = Opcode(2);
-    pub const Ping: Opcode = Opcode(9);
-    pub const Pong: Opcode = Opcode(10);
-    // Upper-case aliases for callers that use the screaming-snake names
-    // (`uWS::OpCode::TEXT` etc.). Same bit values; both spellings are accepted
-    // so the merge of `bun_uws::Opcode` into this type doesn't ripple.
-    pub const BINARY: Opcode = Opcode(2);
-}
-
-/// `uWS::WebSocket::SendStatus`.
-#[repr(u32)]
-#[derive(Clone, Copy, Eq, PartialEq, Debug)]
+/// From best to worst.
+#[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Debug)]
 pub enum SendStatus {
-    Backpressure = 0,
-    Success = 1,
-    Dropped = 2,
+    Success,
+    Backpressure,
+    Dropped,
 }
 
 /// `bun.timespec` — `us_loop_run_bun_tick` takes `*const timespec`.
@@ -170,11 +151,11 @@ pub use bun_core::Timespec;
 /// openssl.cpp's functions that need only an `SSL*`: what the TLS engine over a `us_socket_t` and `SSLWrapper` share.
 pub mod ssl {
     use super::{SslCtx, us_bun_verify_error_t};
-    use bun_boringssl_sys::{SSL, SSL_SESSION};
+    use bun_boringssl_sys::{OwnedSsl, OwnedSslCtx, SSL, SSL_SESSION};
     use core::ffi::{c_char, c_int, c_uint, c_void};
     unsafe extern "C" {
         /// `SSL_new` and the setup of a client or a server. Never null.
-        pub fn us_ssl_new(ctx: *mut SslCtx, is_client: c_int) -> *mut SSL;
+        pub safe fn us_ssl_new(ctx: &SslCtx, is_client: c_int) -> OwnedSsl;
         /// `requestCert` / `rejectUnauthorized` as BoringSSL's verify mode.
         pub safe fn us_ssl_set_verify_mode(
             ssl: &SSL,
@@ -187,7 +168,7 @@ pub mod ssl {
         /// `check(owner, ssl)` gives the verify step's `US_IDENTITY_*` verdict. `owner` must outlive `ssl`.
         pub fn us_ssl_set_identity_check(
             ssl: &SSL,
-            check: extern "C" fn(*mut c_void, *mut SSL) -> c_int,
+            check: extern "C" fn(*mut c_void, &mut SSL) -> c_int,
             owner: *mut c_void,
         );
         /// 1 when the verify step of this handshake asked the owner for the server's name.
@@ -200,17 +181,17 @@ pub mod ssl {
         pub fn us_ssl_take_error_reason(reason: *mut c_char, length: usize) -> c_int;
         /// Answers `SSL_ERROR_WANT_RENEGOTIATE` within the context's budget. 0 if refused.
         pub safe fn us_ssl_renegotiate(ssl: &SSL) -> c_int;
-        /// The `TLSSocket` that BoringSSL's callbacks on `ssl` report to. Stored verbatim, never dereferenced there.
-        pub safe fn us_ssl_set_bun_socket(ssl: &SSL, bun_socket: *mut c_void);
+        /// The `TLSSocket` that BoringSSL's callbacks on `ssl` report to. It must be taken back, with null, before it dies.
+        pub fn us_ssl_set_bun_socket(ssl: &SSL, bun_socket: *mut c_void);
         pub safe fn us_ssl_bun_socket(ssl: &SSL) -> *mut c_void;
-        /// Hands what the new-session and keylog callbacks parked to that socket. Runs JS.
-        pub safe fn us_ssl_flush_pending_events(ssl: &SSL);
+        /// Hands what the new-session and keylog callbacks parked to that socket. Runs JS, which must not be able to free `ssl`.
+        pub fn us_ssl_flush_pending_events(ssl: &SSL);
         /// The session the new-session callback delivered last, borrowed. Null if none.
         pub safe fn us_ssl_latest_session(ssl: &SSL) -> *mut SSL_SESSION;
         /// Asks `us_dispatch_server_name` for the context of this SSL's server name.
         pub safe fn us_ssl_on_server_name(ssl: &SSL);
-        /// Takes the reference `ctx` carries. 1 if the handshake waited for this answer: drive it again.
-        pub fn us_ssl_sni_resolve(ssl: &SSL, ctx: *mut SslCtx, error: c_int) -> c_int;
+        /// 1 if the handshake waited for this answer: drive it again.
+        pub safe fn us_ssl_sni_resolve(ssl: &SSL, ctx: Option<OwnedSslCtx>, error: c_int) -> c_int;
         /// How many bytes may wait behind the ClientHello of a suspended handshake.
         pub safe fn us_ssl_sni_held_max() -> c_uint;
         /// 1 while an asynchronous SNICallback has the handshake suspended.
@@ -233,7 +214,7 @@ pub mod socket_transfer {
     use super::LIBUS_SOCKET_DESCRIPTOR;
     use core::ffi::{c_char, c_int, c_uint, c_void};
     unsafe extern "C" {
-        pub safe fn bsd_socket_export_size() -> c_int;
+        pub safe fn bsd_socket_is_listening(fd: LIBUS_SOCKET_DESCRIPTOR) -> c_int;
         pub fn bsd_socket_export(
             fd: LIBUS_SOCKET_DESCRIPTOR,
             target_pid: c_uint,
@@ -241,12 +222,12 @@ pub mod socket_transfer {
         ) -> c_int;
         pub fn bsd_socket_import(info: *mut c_void, err: *mut c_int) -> LIBUS_SOCKET_DESCRIPTOR;
         pub safe fn bsd_close_socket(fd: LIBUS_SOCKET_DESCRIPTOR);
-        pub fn bsd_create_bound_socket(
-            host: *const c_char,
+        pub safe fn bsd_create_bound_socket(
+            host: bun_core::CStrRef<'_>,
             port: c_int,
             options: c_int,
-            out_port: *mut c_int,
-            error: *mut c_int,
+            out_port: &mut c_int,
+            error: &mut c_int,
         ) -> LIBUS_SOCKET_DESCRIPTOR;
         pub fn bsd_create_bound_socket_unix(
             path: *const c_char,
@@ -274,8 +255,11 @@ pub mod h2;
 #[path = "h3.rs"]
 pub mod h3;
 mod hpack;
+mod http1;
 #[path = "InternalLoopData.rs"]
 pub mod internal_loop_data;
+#[cfg(windows)]
+mod iocp;
 #[path = "ListenSocket.rs"]
 pub mod listen_socket;
 #[path = "Loop.rs"]
@@ -292,12 +276,10 @@ pub mod socket_context;
 pub mod socket_group;
 #[path = "SocketKind.rs"]
 pub mod socket_kind;
+#[path = "SocketOwner.rs"]
+mod socket_owner;
 #[path = "thunk.rs"]
 pub mod thunk;
-// libuv only — use `bun_event_loop::EventLoopTimer` elsewhere.
-#[cfg(windows)]
-#[path = "Timer.rs"]
-pub mod timer;
 #[path = "udp.rs"]
 pub mod udp;
 #[path = "us_socket_t.rs"]
@@ -313,6 +295,7 @@ pub mod socket;
 #[cfg(socket_fault_injection)]
 pub mod fault_inject {
     use core::ffi::c_int;
+    use core::sync::atomic::{AtomicI32, Ordering};
 
     pub const RECV: c_int = 0;
     pub const SEND: c_int = 1;
@@ -326,7 +309,7 @@ pub mod fault_inject {
     /// `us_internal_init_loop_ssl_data`.
     pub const SSL_LOOP_BUFFER: c_int = 10;
     /// Not a syscall: poll registration in `us_poll_start_rc`
-    /// (`uv_poll_init_socket` on Windows, `EPOLL_CTL_ADD` / `kevent` on
+    /// (`SocketRegistration::new` on Windows, `EPOLL_CTL_ADD` / `kevent` on
     /// epoll/kqueue).
     pub const POLL_START: c_int = 11;
     /// Not a syscall: the JS `Buffer` allocated for a TLS session/keylog
@@ -334,6 +317,8 @@ pub mod fault_inject {
     pub const SESSION_BUFFER: c_int = 12;
     /// Not a syscall: one `SSL_write` call in `us_internal_ssl_writev`.
     pub const SSL_WRITE: c_int = 13;
+    /// Not a syscall: the room for a chunk in the buffer of a `ByteStream`.
+    pub const BYTE_STREAM_BUFFER: c_int = 14;
 
     pub const ACTION_NONE: c_int = 0;
     pub const ACTION_ERRNO: c_int = 1;
@@ -354,38 +339,46 @@ pub mod fault_inject {
     unsafe extern "C" {
         pub fn us_fault_set(syscall: c_int, rule: *const UsFaultRule);
         pub safe fn us_fault_clear_all();
-        pub fn us_fault_hit(syscall: c_int, fd: c_int, out: *mut isize, clamp: *mut c_int)
-        -> c_int;
+        safe static us_fault_armed: AtomicI32;
+        pub(crate) safe fn us_fault_hit(
+            syscall: c_int,
+            fd: c_int,
+            out: &mut isize,
+            clamp: &mut c_int,
+        ) -> c_int;
+    }
+
+    /// `US_FAULT_CHECK` for a hook that has no descriptor.
+    pub fn fails(hook: c_int) -> bool {
+        us_fault_armed.load(Ordering::Acquire) != 0 && us_fault_hit(hook, -1, &mut 0, &mut 0) != 0
     }
 }
 pub use socket::{
-    AnySocket, ConnectError, InternalSocket, NewSocketHandler, SocketHandler, SocketTCP, SocketTLS,
-    Transport, TransportHandle,
+    AnySocket, InternalSocket, NewSocketHandler, SocketHandler, SocketTCP, SocketTLS, Transport,
+    TransportHandle,
 };
 
 // ───────────────────────────── re-exports ────────────────────────────────────
 
 pub use internal_loop_data::InternalLoopData;
-#[cfg(windows)]
-pub use loop_::WindowsLoop;
 pub use loop_::{Loop, NOW_NS_UNKNOWN, ThreadLoop};
 pub use socket_kind::SocketKind;
-#[cfg(windows)]
-pub use timer::Timer;
 
 pub use body_reader_mixin::BodyReaderMixin;
 pub use connecting_socket::ConnectingSocket;
 pub use listen_socket::{ListenSocket, OwnedListenSocket};
 pub use request::{AnyRequest, Request};
 pub use response::c::uws_res;
-pub use response::{AnyResponse, SocketAddress, WebSocketUpgradeContext};
+pub use response::{AnyResponse, SocketAddress};
 pub use socket_context::BunSocketContextOptions;
-pub use socket_group::ConnectResult;
-pub use socket_group::SocketGroup;
+pub use socket_group::{ConnectTarget, InitializedGroup, ListenTarget, SocketGroup};
+pub use socket_owner::{
+    AnySocketCell, SocketCell, SocketOwner, SocketOwnerRef, SocketWithOwner, UnownedSocket,
+    register_vtable,
+};
 pub use us_socket::{CloseCode, QueuedInput, UsIoVec, us_socket_t};
-pub use web_socket::{AnyWebSocket, RawWebSocket, WebSocketBehavior};
+pub use web_socket::{AnyWebSocket, WebSocketBehavior, WebSocketUpgradeContext};
 
 /// Legacy aliases for `App<SSL>` / `Response<SSL>`.
 pub type NewApp<const SSL: bool> = app::App<SSL>;
 pub type NewAppResponse<const SSL: bool> = response::Response<SSL>;
-pub type Socket = us_socket::us_socket_t;

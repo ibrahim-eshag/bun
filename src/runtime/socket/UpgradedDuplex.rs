@@ -19,9 +19,11 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{GlobalRef, JSGlobalObject, JSValue, JsCell, JsResult, host_fn};
-use bun_ptr::RefPtr;
+use bun_ptr::{AliasableBox, RefPtr};
 use bun_uws::ssl_wrapper::{self, SSLWrapper};
-use bun_uws::{Transport, us_bun_verify_error_t};
+use bun_uws::{
+    SocketOwner as _, SocketOwnerRef, SocketWithOwner, Transport, us_bun_verify_error_t,
+};
 
 use super::TLSSocket;
 use crate::dispatch::fold;
@@ -34,18 +36,15 @@ bun_output::declare_scope!(UpgradedDuplex, visible);
 pub(crate) static LIVE_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(bun_ptr::CellRefCounted)]
-#[ref_count(destroy = Self::queue_free)]
+#[ref_count(destroy_box = Self::queue_free)]
 pub(crate) struct UpgradedDuplex {
-    /// One ref for the open connection and one per entry point on the stack ([`Self::keep_alive`]). At zero the `Close` hop frees `self`.
+    /// One ref for the open connection, one for the queued `start_tls` and one per entry point on the stack ([`Self::keep_alive`]). At zero the free is queued.
     ref_count: Cell<u32>,
     handle: bun_uws::TransportHandle,
     connection_ref: JsCell<Option<RefPtr<Self>>>,
     /// The socket that hears this engine's events. `None` once it heard its close or its connect error.
-    tls: JsCell<Option<RefPtr<TLSSocket>>>,
-    task_event: Cell<EventState>,
-    /// A `task_event` hop is in the VM's queue. It holds `self` by pointer, so at most one may exist.
-    queued: Cell<bool>,
-    /// Taken by the `StartTLS` hop.
+    tls: SocketOwnerRef<TLSSocket, true>,
+    /// Taken by `start_tls`.
     ctx: JsCell<Option<bun_boringssl_sys::OwnedSslCtx>>,
     is_open: Cell<bool>,
     is_client: bool,
@@ -82,7 +81,7 @@ pub(crate) struct UpgradedDuplex {
     /// [`Self::drain_pending`] as soon as the engine is up.
     pub pending_data: JsCell<Vec<u8>>,
     /// The transport closed before the TLS engine existed (same window as
-    /// [`Self::pending_data`]). Consumed by the queued `StartTLS` task.
+    /// [`Self::pending_data`]). Consumed by the queued `start_tls`.
     pub pending_close: Cell<bool>,
     /// [`Self::shutdown`] arrived before the engine existed. [`Self::drain_pending`] replays it.
     pub pending_shutdown: Cell<bool>,
@@ -101,12 +100,6 @@ pub(crate) struct ServerVerify {
     pub request_cert: bool,
     /// `rejectUnauthorized` — only meaningful when `request_cert` is set.
     pub reject_unauthorized: bool,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum EventState {
-    StartTLS,
-    Close,
 }
 
 /// Lazily create-and-cache a JS host-function callback in `shadow`, mirrored
@@ -169,14 +162,19 @@ impl UpgradedDuplex {
     }
 
     /// `self` as the socket handle its `TLSSocket` holds.
-    pub(crate) fn socket(&self) -> bun_uws::SocketTLS {
-        bun_uws::SocketTLS::from_transport(&raw const self.handle)
+    fn socket(&self) -> bun_uws::SocketTLS<'_> {
+        bun_uws::SocketTLS::from_transport(&self.handle)
     }
 
-    /// The socket to dispatch an event to. Every dispatch runs under an entry point's [`Self::keep_alive`].
-    fn listener(&self) -> Option<RefPtr<TLSSocket>> {
+    fn socket_with_owner(&self) -> SocketWithOwner<'_, TLSSocket, true> {
+        // SAFETY: `tls` drops with `self`.
+        unsafe { SocketWithOwner::new(&self.tls, self.socket()) }
+    }
+
+    /// What to dispatch an event to. Every dispatch runs under an entry point's [`Self::keep_alive`].
+    fn listener(&self) -> SocketWithOwner<'_, TLSSocket, true> {
         self.debug_assert_kept_alive();
-        self.tls.get().clone()
+        self.socket_with_owner()
     }
 }
 
@@ -184,29 +182,20 @@ impl ssl_wrapper::Handler for &UpgradedDuplex {
     fn on_open(&mut self) {
         bun_output::scoped_log!(UpgradedDuplex, "onOpen");
         self.is_open.set(true);
-        if let Some(tls) = self.listener() {
-            fold(tls.on_open(self.socket()));
-        }
+        TLSSocket::on_transport_open(&self.listener());
     }
 
     fn on_data(&mut self, decoded_data: &[u8]) {
         bun_output::scoped_log!(UpgradedDuplex, "onData ({})", decoded_data.len());
-        if let Some(tls) = self.listener() {
-            fold(tls.on_data(self.socket(), decoded_data));
-        }
+        TLSSocket::dispatch_data(self.listener(), decoded_data);
     }
 
     fn on_handshake(&mut self, handshake_success: bool, ssl_error: us_bun_verify_error_t) {
         bun_output::scoped_log!(UpgradedDuplex, "onHandshake");
-        if let Some(tls) = self.listener() {
-            fold(tls.on_handshake(self.socket(), handshake_success as i32, ssl_error));
-        }
+        TLSSocket::dispatch_handshake(self.listener(), handshake_success as i32, ssl_error);
         // Retry writes parked during the handshake, like openssl.cpp's `ssl_write_wants_read`.
-        if handshake_success
-            && !self.is_shutdown()
-            && let Some(tls) = self.listener()
-        {
-            fold(tls.on_writable(self.socket()));
+        if handshake_success && !self.is_shutdown() {
+            TLSSocket::dispatch_writable(self.listener());
         }
     }
 
@@ -217,9 +206,9 @@ impl ssl_wrapper::Handler for &UpgradedDuplex {
 
     fn on_end(&mut self) -> bool {
         if self.half_open
-            && let Some(tls) = self.listener()
+            && let Some(tls) = self.listener().owner().cloned()
         {
-            fold(tls.on_end(self.socket()));
+            fold(tls.on_end());
         }
         self.half_open
     }
@@ -240,8 +229,8 @@ impl UpgradedDuplex {
         js_wrapper.ensure_still_alive();
 
         // Taken first: a throw from `duplex.end()` below must not reach the closed socket.
-        if let Some(tls) = self.tls.replace(None) {
-            fold(tls.on_close(self.socket(), 0, None));
+        if let Some(tls) = self.tls.take() {
+            fold(tls.on_close(self.socket(), 0));
         }
         self.release_connection();
         // closes the underlying duplex
@@ -251,7 +240,7 @@ impl UpgradedDuplex {
             self.resume_stream();
         }
 
-        // Early teardown (the `Close` hop drops the struct later).
+        // Early teardown (a task drops the struct later).
         self.teardown();
         js_wrapper.ensure_still_alive();
     }
@@ -382,7 +371,7 @@ impl UpgradedDuplex {
     fn drain_pending(&self) {
         let _keep_alive = self.keep_alive();
         // Nothing to replay, or the engine never came up (the socket died
-        // before `StartTLS`). Bail before taking so the bytes are not
+        // before `start_tls`). Bail before taking so the bytes are not
         // destroyed by a drain that could not deliver them.
         if self.wrapper_ref().is_none() {
             return;
@@ -409,11 +398,11 @@ impl UpgradedDuplex {
     /// A throw from the wrapped stream, or bytes it delivered in a form TLS can't read.
     fn on_error(&self, err_value: JSValue) {
         if self.is_open.get() {
-            if let Some(tls) = self.listener() {
+            if let Some(tls) = self.listener().owner().cloned() {
                 fold(tls.handle_error(err_value));
                 return;
             }
-        } else if let Some(tls) = self.tls.replace(None) {
+        } else if let Some(tls) = self.tls.take() {
             return self.fail_connect(tls);
         }
         // The socket has closed: uncaught, like what a transport method throws in node.
@@ -421,7 +410,7 @@ impl UpgradedDuplex {
         let _ = vm.uncaught_exception(vm.global(), err_value, false);
     }
 
-    /// Reports ECONNREFUSED to a socket that never opened. The still-queued `StartTLS` hop then finds no socket to open.
+    /// Reports ECONNREFUSED to a socket that never opened. The still-queued `start_tls` then finds no socket to open.
     fn fail_connect(&self, tls: RefPtr<TLSSocket>) {
         self.debug_assert_kept_alive();
         // Neuter the listener thunks while the wrapper is still strongly held.
@@ -429,7 +418,7 @@ impl UpgradedDuplex {
         fold(tls.handle_connect_error(bun_sys::SystemErrno::ECONNREFUSED, 0));
     }
 
-    /// The transport closed, or `StartTLS` could not start it.
+    /// The transport closed, or `start_tls` could not start it.
     fn release_connection(&self) {
         if let Some(_connection_ref) = self.connection_ref.take() {
             // Nothing is left for the owning context to close, and its hook would take a ref.
@@ -438,45 +427,22 @@ impl UpgradedDuplex {
     }
 
     /// The last ref is usually an entry point's guard, which drops while that entry point's `&self` is live: a hop frees `this`.
-    fn queue_free(this: *mut Self) {
-        // SAFETY: the count just reached zero; `this` is live until that hop runs.
-        unsafe { &*this }.enqueue(EventState::Close);
-    }
-
-    fn enqueue(&self, event: EventState) {
-        self.task_event.set(event);
-        // An entry that is already in the queue runs the updated `task_event`.
-        if !self.queued.replace(true) {
-            self.vm
-                .event_loop()
-                .enqueue_task(bun_jsc::Task::init(std::ptr::from_ref(self).cast_mut()));
-        }
-    }
-
-    /// SAFETY: `this` is the queued engine, which the `Close` hop frees.
-    pub(crate) unsafe fn run_event(this: *mut Self) {
-        // SAFETY: fn contract.
-        let engine = unsafe { &*this };
-        engine.queued.set(false);
-        match engine.task_event.get() {
-            EventState::StartTLS => engine.start_tls(),
-            // SAFETY: the last ref queued this hop, and no borrow of `*this` is live.
-            EventState::Close => drop(unsafe { bun_core::heap::take(this) }),
-        }
+    fn queue_free(this: AliasableBox<Self>) {
+        let event_loop = this.vm.event_loop();
+        event_loop.enqueue_task(bun_jsc::Task::new::<UpgradedDuplexFree>(this));
     }
 
     /// Deferred from [`Self::upgrade`], so that `on_open` can't re-enter JS before the caller holds the handle.
-    fn start_tls(&self) {
-        let _keep_alive = self.keep_alive();
+    pub(crate) fn start_tls(self: RefPtr<Self>) {
         // A pre-open error took the socket, and no engine exists whose close would release the connection's ref.
-        if self.tls.get().is_none() {
+        if self.tls.is_none() {
             return self.release_connection();
         }
         // The transport closed while this hop was queued: an engine started now could never handshake.
         if self.pending_close.replace(false) {
             return self.finish_close();
         }
-        let ctx = self.ctx.take().expect("StartTLS ran twice");
+        let ctx = self.ctx.take().expect("start_tls ran twice");
         let w = self
             .wrapper
             .get_or_init(|| SSLWrapper::init_with_ctx(ctx, self.is_client));
@@ -501,13 +467,13 @@ impl UpgradedDuplex {
         half_open: bool,
     ) -> RefPtr<Self> {
         js_TLSSocket::duplex_origin_set_cached(js_wrapper, global, origin);
+        // No poll ref: the stream's events drive this engine, so like node's TLSWrap over a JS stream it doesn't hold the loop open.
+        tls.mark_active();
         let this = bun_core::heap::into_raw(Box::new(UpgradedDuplex {
             ref_count: Cell::new(1),
             handle: Default::default(),
             connection_ref: JsCell::new(None),
-            tls: JsCell::new(Some(tls)),
-            task_event: Cell::new(EventState::StartTLS),
-            queued: Cell::new(false),
+            tls: SocketOwnerRef::new(Some(tls)),
             ctx: JsCell::new(Some(ctx)),
             is_open: Cell::new(false),
             is_client,
@@ -533,15 +499,13 @@ impl UpgradedDuplex {
         // SAFETY: the ref it was made with.
         let engine = unsafe { RefPtr::from_raw(this) };
         engine.connection_ref.set(Some(engine.clone()));
-        engine.handle.set(this);
-        if let Some(tls) = engine.tls.get() {
-            tls.socket.set(engine.socket());
-            // No poll ref: the stream's events drive this engine, so like node's TLSWrap over a JS stream it doesn't hold the loop open.
-            tls.mark_active();
-        }
+        // SAFETY: `engine` is `this`.
+        unsafe { engine.handle.set(this) };
+        engine.socket_with_owner().attach();
         // SAFETY: fully initialised and heap-pinned; dropping the handle disarms it.
         unsafe { bun_jsc::AbortHandle::arm_owner(this, context) };
-        engine.enqueue(EventState::StartTLS);
+        let task = bun_jsc::Task::new::<Self>(engine.clone());
+        engine.vm.event_loop().enqueue_task(task);
         engine
     }
 
@@ -697,9 +661,7 @@ impl Transport for UpgradedDuplex {
     }
 
     fn ssl(&self) -> Option<*mut bun_boringssl_sys::SSL> {
-        self.wrapper_ref()
-            .and_then(|w| w.ssl.get())
-            .map(|p| p.as_ptr())
+        Some(self.wrapper_ref()?.ssl()?.as_ptr())
     }
 
     /// The JS duplex may be dead too, so the SSL shutdown that follows writes no close_notify and ends nothing.
@@ -728,29 +690,31 @@ bun_jsc::impl_abort_handle_owner!(UpgradedDuplex, abort_handle, |this, _cause| {
 
 impl bun_event_loop::Taskable for UpgradedDuplex {
     const TAG: bun_event_loop::TaskTag = bun_event_loop::task_tag::UpgradedDuplex;
-    /// The one queued hop will not run. A `StartTLS` that never ran made no engine, so no close detached the socket.
-    unsafe fn release_unrun(this: *mut Self) {
-        // SAFETY: fn contract; the single queue entry for `this`.
-        let engine = unsafe { &*this };
-        if let Some(tls) = engine.tls.replace(None) {
+    type Payload = RefPtr<Self>;
+    /// A `start_tls` that never ran made no engine, so no close detached the socket.
+    fn release_unrun(engine: Self::Payload) {
+        if let Some(tls) = engine.tls.take() {
             // Neuter the listener thunks while the wrapper is still strongly held.
             engine.teardown();
-            // Detaches the socket, so its finalizer finds nothing to reach into. `Err` is left for the release dispatcher's fold.
-            let _ = tls.on_close(engine.socket(), 0, None);
+            // `Err` is left for the release dispatcher's fold.
+            let _ = tls.on_close(engine.socket(), 0);
         }
-        // Still `queued`, so at zero `queue_free` leaves the free to this call.
         engine.release_connection();
-        engine.queued.set(false);
-        // An entry point on the stack still holds it: the release of that ref queues the free.
-        if engine.ref_count.get() == 0 {
-            // SAFETY: fn contract; nothing holds `this` and no borrow of it is live.
-            drop(unsafe { bun_core::heap::take(this) });
-        }
     }
-    /// The hop continues the script that upgraded the stream: once that context has stopped, `StartTLS` must not run.
-    unsafe fn context(this: *const Self) -> bun_event_loop::ContextId {
-        // SAFETY: fn contract: the queued engine.
-        unsafe { (*this).context }
+    /// The hop continues the script that upgraded the stream: once that context has stopped, `start_tls` must not run.
+    fn context(engine: &Self::Payload) -> bun_event_loop::ContextId {
+        engine.context
+    }
+}
+
+/// [`UpgradedDuplex::queue_free`]'s task.
+pub(crate) struct UpgradedDuplexFree;
+impl bun_event_loop::Taskable for UpgradedDuplexFree {
+    const TAG: bun_event_loop::TaskTag = bun_event_loop::task_tag::UpgradedDuplexFree;
+    type Payload = AliasableBox<UpgradedDuplex>;
+    fn release_unrun(_: Self::Payload) {}
+    fn context(engine: &Self::Payload) -> bun_event_loop::ContextId {
+        engine.context
     }
 }
 
@@ -802,8 +766,8 @@ pub(crate) fn on_end(_: &mut JsScope<'_>, callee: JsLocal<'_>) {
         let _keep_alive = this.keep_alive();
 
         // Like node's JSStreamSocket. Ahead of staged bytes too: no handshake can complete after it.
-        if let Some(tls) = this.listener() {
-            fold(tls.on_end(this.socket()));
+        if let Some(tls) = this.listener().owner().cloned() {
+            fold(tls.on_end());
         }
     }
 }

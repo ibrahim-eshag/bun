@@ -857,45 +857,29 @@ fn start_second_process(
     Global::exit(1)
 }
 
-/// `block` is what a parent process hands to the C runtime of its child: a count, then a byte of flags for each
-/// descriptor, then a handle for each. The answer starts at descriptor 3.
-#[cfg(any(windows, test))]
-fn list_open_extra_descriptors(block: &[u8]) -> Vec<bool> {
-    const IS_OPEN: u8 = 1;
-    const MOST_THAT_LIBUV_HANDS_ON: usize = 255;
-    let Some((count, rest)) = block.split_first_chunk::<4>() else {
-        return Vec::new();
-    };
-    let count = (u32::from_ne_bytes(*count) as usize)
-        .min(rest.len() / (1 + size_of::<usize>()))
-        .min(MOST_THAT_LIBUV_HANDS_ON);
-    let flags_from_3_up = rest[..count].iter().skip(3);
-    flags_from_3_up
-        .map(|flags| (flags & IS_OPEN) != 0)
-        .collect()
-}
-
+/// Whether each inherited descriptor is open, starting at descriptor 3.
 #[cfg(windows)]
 fn list_inherited_extra_descriptors() -> Box<[bool]> {
-    let is_still_open = |index: usize| Fd::from_uv(3 + index as i32).native() as isize > 0;
-    list_open_extra_descriptors(bun_sys::windows::inherited_descriptors())
-        .into_iter()
-        .enumerate()
-        .map(|(index, was_open)| was_open && is_still_open(index))
+    use bun_sys::windows_format::crt_descriptors::{MAX_COUNT, open_states};
+    let initial_states = open_states(bun_sys::windows::inherited_descriptors()).take(MAX_COUNT);
+    (0..)
+        .zip(initial_states)
+        .skip(3)
+        .map(|(fd, was_open)| was_open && Fd::from_crt(fd).native() as isize > 0)
         .collect()
 }
 
 #[cfg(windows)]
-fn write_to_named_file(path: &bun_core::ZStr, bytes: &[u8], bytes_after: &[u8]) -> Maybe<File> {
-    let file = File::from_fd(bun_sys::openat(
+fn write_to_named_file(bytes: &[u8], bytes_after: &[u8]) -> Maybe<bun_sys::Tmpfile<ZBox>> {
+    let program = bun_sys::Tmpfile::open(
         Fd::cwd(),
-        path,
+        temporary_path(bun_resolver::fs::RealFS::tmpdir_path()),
         O::RDWR | O::CREAT | O::EXCL,
         0o700,
-    )?);
-    file.write_all(bytes)?;
-    file.write_all(bytes_after)?;
-    Ok(file)
+    )?;
+    program.file.write_all(bytes)?;
+    program.file.write_all(bytes_after)?;
+    Ok(program)
 }
 
 #[cfg(windows)]
@@ -926,12 +910,6 @@ fn run_second_process(arguments: Vec<Vec<u8>>, original_cwd: Option<&[u8]>) -> u
         stderr: sync::SyncStdio::Inherit,
         stdout: sync::SyncStdio::Inherit,
         stdin: sync::SyncStdio::Inherit,
-        windows: crate::api::bun_process::WindowsOptions {
-            loop_: bun_jsc::EventLoopHandle::init_mini(bun_event_loop::MiniEventLoop::init_global(
-                None,
-            )),
-            ..Default::default()
-        },
         inherited_extra_fds: list_inherited_extra_descriptors(),
         ..Default::default()
     });
@@ -971,15 +949,9 @@ fn start_second_process(
         Output::flush();
         Global::exit(run_second_process(arguments, original_cwd))
     };
-    let path = temporary_path(bun_resolver::fs::RealFS::tmpdir_path());
-    let file = match write_to_named_file(&path, bytes, handover.bytes_after) {
-        Ok(file) => file,
-        Err(error) => {
-            let _ = bun_sys::unlinkat(Fd::cwd(), &path);
-            exit_write_failed(&error)
-        }
-    };
-    let handle = file.fd().native();
+    let program = write_to_named_file(bytes, handover.bytes_after)
+        .unwrap_or_else(|error| exit_write_failed(&error));
+    let handle = program.file.fd().native();
     let _ = bun_sys::windows::make_inheritable(handle);
     let descriptor_text = (handle as usize).to_string();
     let arguments = second_process_arguments(
@@ -989,8 +961,7 @@ fn start_second_process(
     );
     Output::flush();
     let exit_code = run_second_process(arguments, original_cwd);
-    drop(file);
-    let _ = bun_sys::unlinkat(Fd::cwd(), &path);
+    drop(program);
     Global::exit(exit_code)
 }
 
@@ -1013,7 +984,7 @@ fn parse_descriptor(text: &[u8]) -> Option<Fd> {
 #[cold]
 #[inline(never)]
 pub(crate) fn use_graph_descriptor(text: &[u8]) {
-    if Graph::get().is_some() {
+    if Graph::get_ref().is_some() {
         return;
     }
     let Some(descriptor) = parse_descriptor(text) else {
@@ -1102,7 +1073,7 @@ pub(crate) const PROGRAM_FILE_FLAG: &[u8] = b"--aot-program-file=";
 #[cfg(not(bun_locked_environment))]
 #[cold]
 #[inline(never)]
-pub(crate) fn load_program_file() -> bun_standalone_graph::Result<Option<*mut Graph>> {
+pub(crate) fn load_program_file() -> bun_standalone_graph::Result<Option<&'static Graph>> {
     use bun_resolver::compiled_program::{FILE_IN_PLACE_OF_EXECUTABLE, FileInPlaceOfExecutable};
 
     if bun_core::getenv_z(bun_core::zstr!("BUN_FEATURE_FLAG_INTERNAL_FOR_TESTING")).is_none() {
@@ -1336,10 +1307,7 @@ pub(crate) extern "C" fn Bun__AOT__isBetweenLoadOfTestFileAndItsCallbacks(
         && global
             .bun_vm()
             .pending_internal_promise()
-            .is_some_and(|load| {
-                bun_jsc::JSInternalPromise::opaque_mut(load).status()
-                    != bun_jsc::js_promise::Status::Pending
-            })
+            .is_some_and(|load| load.status() != bun_jsc::js_promise::Status::Pending)
 }
 
 /// BunCompiledModules.cpp. Immediates that were set have yet to run.

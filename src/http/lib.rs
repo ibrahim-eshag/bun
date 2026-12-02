@@ -47,14 +47,12 @@ pub mod signals;
 #[path = "ThreadSafeStreamBuffer.rs"]
 pub mod thread_safe_stream_buffer;
 mod verbose;
-#[path = "websocket.rs"]
-pub mod websocket;
 
 // ── crate-root re-exports ──
 pub use async_http::AsyncHTTP;
 pub(crate) use async_http::InFlightRequest;
 pub use certificate_info::CertificateInfo;
-pub use decompressor::Decompressor;
+pub use decompressor::{Decompressor, UnfinishedStream};
 pub use header_builder::HeaderBuilder;
 pub use headers::Headers;
 pub(crate) use http_cert_error::HTTPCertError;
@@ -205,6 +203,7 @@ pub struct Flags {
     /// Whether this request stays out of the keep-alive pool. See `PoolBypass`.
     pub(crate) pool_bypass: PoolBypass,
     pub(crate) disable_decompression: bool,
+    pub unfinished_stream: UnfinishedStream,
     pub(crate) did_have_handshaking_error: bool,
     /// `PooledSocket::verification` of the socket this request took from the
     /// pool, so a weaker request re-pooling it doesn't downgrade the record.
@@ -233,6 +232,7 @@ impl Default for Flags {
             disable_keepalive: false,
             pool_bypass: PoolBypass::Off,
             disable_decompression: false,
+            unfinished_stream: UnfinishedStream::Reject,
             did_have_handshaking_error: false,
             reused_socket_verification: PeerVerification::None,
             force_last_modified: false,
@@ -436,7 +436,7 @@ impl HTTPClient<'_> {
             self.state.flags.received_last_chunk = ended;
             report |= self.handle_response_body(body, false)?;
         } else if ended {
-            self.end_body()?;
+            self.end_body(TransportEnd::Clean)?;
         }
         if self.state.is_done() {
             return Ok(StreamProgress::Complete);
@@ -665,7 +665,7 @@ impl HTTPClientResultCallback {
 // The heavy `impl HTTPClient` (socket dispatch / state machine) remains
 // gated below until the missing
 // `bun_uws::NewSocketHandler` methods (`ext`/`timeout`/`raw_write`/`flush`/
-// `shutdown`/`connect_group`/…) land.
+// `shutdown`/…) land.
 
 use bun_url::URL;
 pub use bun_url::strip_ipv6_brackets;
@@ -742,13 +742,12 @@ impl ProxySettings {
 }
 
 /// What owns a started request between two events. `HTTPThread` routes other threads' messages by it.
-#[derive(Copy, Clone)]
 pub(crate) enum Carrier {
     /// In `HttpThread::held`: the response has arrived, and its body waits for the consumer or the next decode pass. Or a redirect waits for the headers of its hop.
     None,
     /// HTTP/1.1, from the dial on. Also the first request of an HTTP/2 connection until ALPN answers.
-    Tcp(http_context::HTTPSocket<false>),
-    Tls(http_context::HTTPSocket<true>),
+    Tcp(bun_uws::SocketCell<false>),
+    Tls(bun_uws::SocketCell<true>),
     /// In the `waiters` of a `PendingConnect` of this context, until another request's handshake tells whether the origin speaks HTTP/2.
     H2Connect(*mut HttpsContext),
     /// In the session's `pending_attach`.
@@ -910,7 +909,7 @@ use bun_uws as uws;
 use bun_wyhash::Wyhash;
 
 use crate::http_context::HTTPSocket as HttpSocket;
-use crate::internal_state::{RequestStage, ResponseStage};
+use crate::internal_state::{RequestStage, ResponseStage, TransportEnd};
 use crate::proxy_tunnel::TunnelClosed;
 use crate::ssl_wrapper::SSLWrapper;
 use crate::verbose::{CurlFormatter, HeaderFormatter, ResponseFormatter, trace_line_prefix};
@@ -1106,40 +1105,32 @@ pub enum AlpnOffer {
 /// the ALPN protocol list for `offer`, and enables SCT/OCSP stapling. Called
 /// before a TLS socket's first handshake. It must run even when the hostname is an
 /// IP literal (with empty SNI) so ALPN is still advertised.
-///
-// `ssl` is the live SSL handle for a just-opened socket (BoringSSL never
-// returns null); `hostname` is null (no SNI for IP literals) or a
-// NUL-terminated buffer that outlives this call. The deref is null-guarded.
-#[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub fn configure_http_client_with_alpn(
-    ssl: &mut boringssl::c::SSL,
-    hostname: *const core::ffi::c_char,
+    ssl: &boringssl::c::SSL,
+    hostname: Option<bun_core::CStrRef<'_>>,
     offer: AlpnOffer,
 ) {
-    // SAFETY: `ssl` is a live `&mut SSL`; `hostname` is null-guarded before deref.
-    unsafe {
-        if !hostname.is_null() && *hostname != 0 {
-            boringssl::c::SSL_set_tlsext_host_name(ssl, hostname);
-        }
-        boringssl::c::SSL_clear_options(ssl, boringssl::c::SSL_OP_LEGACY_SERVER_CONNECT);
-        boringssl::c::SSL_set_options(ssl, boringssl::c::SSL_OP_LEGACY_SERVER_CONNECT);
-
-        const ALPN_H1: &[u8] = &[8, b'h', b't', b't', b'p', b'/', b'1', b'.', b'1'];
-        const ALPN_H2: &[u8] = &[2, b'h', b'2'];
-        const ALPN_H2_H1: &[u8] = &[
-            2, b'h', b'2', 8, b'h', b't', b't', b'p', b'/', b'1', b'.', b'1',
-        ];
-        let alpns: &'static [u8] = match offer {
-            AlpnOffer::H1 => ALPN_H1,
-            AlpnOffer::H1OrH2 => ALPN_H2_H1,
-            AlpnOffer::H2Only => ALPN_H2,
-        };
-        let rc = boringssl::c::SSL_set_alpn_protos(ssl, alpns.as_ptr(), alpns.len());
-        debug_assert_eq!(rc, 0);
-
-        boringssl::c::SSL_enable_signed_cert_timestamps(ssl);
-        boringssl::c::SSL_enable_ocsp_stapling(ssl);
+    if let Some(hostname) = hostname.filter(|hostname| !hostname.to_cstr().is_empty()) {
+        boringssl::c::SSL_set_tlsext_host_name(ssl, hostname);
     }
+    boringssl::c::SSL_clear_options(ssl, boringssl::c::SSL_OP_LEGACY_SERVER_CONNECT);
+    boringssl::c::SSL_set_options(ssl, boringssl::c::SSL_OP_LEGACY_SERVER_CONNECT);
+
+    const ALPN_H1: &[u8] = &[8, b'h', b't', b't', b'p', b'/', b'1', b'.', b'1'];
+    const ALPN_H2: &[u8] = &[2, b'h', b'2'];
+    const ALPN_H2_H1: &[u8] = &[
+        2, b'h', b'2', 8, b'h', b't', b't', b'p', b'/', b'1', b'.', b'1',
+    ];
+    let alpns: &'static [u8] = match offer {
+        AlpnOffer::H1 => ALPN_H1,
+        AlpnOffer::H1OrH2 => ALPN_H2_H1,
+        AlpnOffer::H2Only => ALPN_H2,
+    };
+    let accepted = ssl.set_alpn_protos(alpns);
+    debug_assert!(accepted);
+
+    boringssl::c::SSL_enable_signed_cert_timestamps(ssl);
+    boringssl::c::SSL_enable_ocsp_stapling(ssl);
 }
 
 // ── EntryList column accessors ──────────────────────────────────────────
@@ -1562,8 +1553,8 @@ impl<'a> HTTPClient<'a> {
 impl Carrier {
     pub(crate) fn abort(self, async_http_id: u64) {
         match self {
-            Self::Tcp(socket) => HTTPContext::enter_carried(socket, |c| c.close_and_abort(socket)),
-            Self::Tls(socket) => HTTPContext::enter_carried(socket, |c| c.close_and_abort(socket)),
+            Self::Tcp(socket) => HTTPContext::enter_carried(&socket, |c, s| c.close_and_abort(s)),
+            Self::Tls(socket) => HTTPContext::enter_carried(&socket, |c, s| c.close_and_abort(s)),
             Self::H2Connect(ctx) => HTTPClient::ssl_ctx_mut(ctx)
                 .take_pending_h2_waiter(async_http_id)
                 .fail(crate::Error::Aborted),
@@ -1578,10 +1569,10 @@ impl Carrier {
     pub(crate) fn request_stream_message(self, message: http_thread::WriteMessageType) {
         match self {
             Self::Tcp(socket) => {
-                HTTPContext::enter_carried(socket, |c| c.on_request_stream_message(message, socket))
+                HTTPContext::enter_carried(&socket, |c, s| c.on_request_stream_message(message, s))
             }
             Self::Tls(socket) => {
-                HTTPContext::enter_carried(socket, |c| c.on_request_stream_message(message, socket))
+                HTTPContext::enter_carried(&socket, |c, s| c.on_request_stream_message(message, s))
             }
             Self::H2(stream) => h2::ClientSession::stream_request_body(stream, message),
             Self::H3(stream) => h3::ClientSession::stream_request_body(stream, message),
@@ -1592,8 +1583,8 @@ impl Carrier {
     /// See [`HTTPClient::send_held_body`].
     pub(crate) fn receive_resumed(self, async_http_id: u64) {
         match self {
-            Self::Tcp(socket) => HTTPContext::enter_carried(socket, |c| c.resume_receive(socket)),
-            Self::Tls(socket) => HTTPContext::enter_carried(socket, |c| c.resume_receive(socket)),
+            Self::Tcp(socket) => HTTPContext::enter_carried(&socket, |c, s| c.resume_receive(s)),
+            Self::Tls(socket) => HTTPContext::enter_carried(&socket, |c, s| c.resume_receive(s)),
             Self::H2(stream) => h2::ClientSession::resume_receive(stream),
             Self::H3(stream) => h3::ClientSession::resume_receive(stream),
             Self::None => InFlightRequest::take_held(async_http_id).resume_held(),
@@ -1605,10 +1596,10 @@ impl Carrier {
     pub(crate) fn cert_check_passed(self) {
         match self {
             Self::Tcp(socket) => {
-                HTTPContext::enter_carried(socket, |c| c.resume_after_cert_check(socket))
+                HTTPContext::enter_carried(&socket, |c, s| c.resume_after_cert_check(s))
             }
             Self::Tls(socket) => {
-                HTTPContext::enter_carried(socket, |c| c.resume_after_cert_check(socket))
+                HTTPContext::enter_carried(&socket, |c, s| c.resume_after_cert_check(s))
             }
             _ => {}
         }
@@ -1687,13 +1678,8 @@ impl<'a> HTTPClient<'a> {
     ) -> ControlFlow<NextStep> {
         if self.wants_server_identity_check() {
             let enforce = self.flags.reject_unauthorized;
-            // SAFETY: `ssl` is a live `&mut SSL` for the open TLS socket whose
-            // peer certificate is being verified.
-            let cert_chain = unsafe { boringssl::c::SSL_get_peer_cert_chain(ssl) };
-            if !cert_chain.is_null() {
-                // SAFETY: cert_chain is a live STACK_OF(X509) owned by the SSL session; index 0 is in bounds when non-null is returned
-                let x509 = unsafe { boringssl::c::sk_X509_value(cert_chain, 0) };
-                if !x509.is_null() {
+            if let Some(cert_chain) = boringssl::c::SSL_get_peer_cert_chain(ssl) {
+                if let Some(x509) = boringssl::c::sk_X509_value(cert_chain, 0) {
                     let hostname = get_tls_hostname(self, allow_proxy_url);
 
                     // check if we need to report the error (probably to `checkServerIdentity` was informed from JS side)
@@ -1706,17 +1692,7 @@ impl<'a> HTTPClient<'a> {
                     let is_proxy_certificate = allow_proxy_url && self.http_proxy.is_some();
                     if !is_proxy_certificate && self.signals.get(signals::Field::CertErrors) {
                         // clone the relevant data
-                        // SAFETY: x509 is a live *mut X509 borrowed from cert_chain; null out-ptr requests size-only
-                        let cert_size =
-                            unsafe { boringssl::c::i2d_X509(x509, core::ptr::null_mut()) };
-                        let mut cert = vec![0u8; usize::try_from(cert_size).expect("int cast")]
-                            .into_boxed_slice();
-                        let mut cert_ptr = cert.as_mut_ptr();
-                        // SAFETY: x509 is live; cert_ptr points at a writable buffer of cert_size bytes
-                        let result_size =
-                            unsafe { boringssl::c::i2d_X509(x509, &raw mut cert_ptr) };
-                        debug_assert!(result_size == cert_size);
-
+                        let cert = Box::<[u8]>::from(&*x509.to_der().expect("i2d_X509"));
                         self.state.certificate_info = Some(CertificateInfo {
                             cert,
                             hostname: Box::<[u8]>::from(hostname),
@@ -1761,10 +1737,18 @@ impl<'a> HTTPClient<'a> {
     }
 
     pub(crate) fn set_socket<const IS_SSL: bool>(&mut self, socket: HttpSocket<IS_SSL>) {
-        self.carrier = if IS_SSL {
-            Carrier::Tls(uws::SocketTLS::from_any(socket.socket))
-        } else {
-            Carrier::Tcp(uws::SocketTCP::from_any(socket.socket))
+        // SAFETY: `on_open` replaces a connecting socket. The carrier is read between two events, and the event in
+        // which the request leaves its socket replaces the carrier or finishes the request.
+        self.carrier = unsafe {
+            if IS_SSL {
+                Carrier::Tls(uws::SocketCell::new(uws::SocketTLS::from_any(
+                    socket.socket,
+                )))
+            } else {
+                Carrier::Tcp(uws::SocketCell::new(uws::SocketTCP::from_any(
+                    socket.socket,
+                )))
+            }
         };
     }
 
@@ -1822,44 +1806,31 @@ impl<'a> HTTPClient<'a> {
     /// Valid only before the handshake starts, so [`Self::on_connect`] is the only caller.
     fn configure_tls<const IS_SSL: bool>(&mut self, socket: HttpSocket<IS_SSL>) {
         if IS_SSL {
-            // SAFETY: socket.get_native_handle() returns a valid *mut SSL on TLS sockets
-            let ssl_ptr: *mut boringssl::c::SSL = socket
-                .get_native_handle()
-                .map(|p| p.cast())
-                .unwrap_or(core::ptr::null_mut());
-            if !ssl_ptr.is_null() {
+            if let Some(ssl) = socket.get_native_handle() {
+                // SAFETY: a TLS socket's handle is its `SSL`; it has just opened, and nothing in this block closes it.
+                let ssl = unsafe { &*ssl.cast::<boringssl::c::SSL>() };
                 let raw_hostname = get_tls_hostname(self, self.http_proxy.is_some());
 
                 // Build a NUL-terminated SNI string only when the hostname is not an
                 // IP literal (RFC 6066 forbids IP SNI). ALPN/SCT/OCSP must still be
                 // configured regardless, so the helper is called unconditionally
-                // below with `null` SNI in the IP case.
-                let mut owned: Vec<u8>; // drops on scope exit
-                let host_z: *const core::ffi::c_char =
-                    if !bun_core::ip_address::is_ip_host(raw_hostname) {
-                        // SAFETY: TEMP_HOSTNAME only accessed from HTTP thread
-                        let temp = scratch::temp_hostname();
-                        if raw_hostname.len() < temp.len() {
-                            temp[..raw_hostname.len()].copy_from_slice(raw_hostname);
-                            temp[raw_hostname.len()] = 0;
-                            temp.as_ptr().cast::<core::ffi::c_char>()
-                        } else {
-                            owned = Vec::with_capacity(raw_hostname.len() + 1);
-                            owned.extend_from_slice(raw_hostname);
-                            owned.push(0);
-                            owned.as_ptr().cast::<core::ffi::c_char>()
-                        }
+                // below with no SNI in the IP case.
+                let owned: bun_core::ZBox;
+                let host_z = if !bun_core::ip_address::is_ip_host(raw_hostname) {
+                    // SAFETY: TEMP_HOSTNAME only accessed from HTTP thread
+                    let temp = scratch::temp_hostname();
+                    if raw_hostname.len() < temp.len() {
+                        temp[..raw_hostname.len()].copy_from_slice(raw_hostname);
+                        Some(bun_core::ZStr::nul_terminate(temp, raw_hostname.len()).into())
                     } else {
-                        core::ptr::null()
-                    };
+                        owned = bun_core::ZBox::from_bytes(raw_hostname);
+                        Some(owned.as_zstr().into())
+                    }
+                } else {
+                    None
+                };
 
-                // SAFETY: `ssl_ptr` was null-checked above and is the live SSL
-                // handle for this just-opened socket.
-                configure_http_client_with_alpn(
-                    unsafe { &mut *ssl_ptr },
-                    host_z,
-                    self.alpn_offer(),
-                );
+                configure_http_client_with_alpn(ssl, host_z, self.alpn_offer());
 
                 if self.flags.reject_unauthorized {
                     socket.set_inline_reject();
@@ -1871,7 +1842,7 @@ impl<'a> HTTPClient<'a> {
                     .filter(|_| crate::session_cache::eligible(self))
                 {
                     let want_tunnel = self.http_proxy.is_some() && self.url.is_https();
-                    // SAFETY: `ssl_ptr` is live and pre-handshake (uSockets starts
+                    // SAFETY: `ssl` is pre-handshake (uSockets starts
                     // the handshake when the open callback returns); `get_ssl_ctx`
                     // returns the static `https_context` or the heap context this
                     // client holds a strong ref on, both of which outlive
@@ -1879,7 +1850,7 @@ impl<'a> HTTPClient<'a> {
                     unsafe {
                         crate::session_cache::install(
                             raw_socket,
-                            ssl_ptr,
+                            ssl,
                             self.get_ssl_ctx::<true>(),
                             self.connected_url.hostname,
                             self.connected_url.get_port_auto(),
@@ -2042,26 +2013,17 @@ impl<'a> HTTPClient<'a> {
         }
 
         if IS_SSL {
-            let ssl_ptr: *mut boringssl::c::SSL = socket
-                .get_native_handle()
-                .map(|p| p.cast())
-                .unwrap_or(core::ptr::null_mut());
-            let mut proto: *const u8 = core::ptr::null();
-            let mut proto_len: c_uint = 0;
-            // SAFETY: ssl_ptr is a live *mut SSL for this socket; out-params are
-            // valid stack locals. `proto[0..proto_len]` is the slice ALPN wrote
-            // (borrowed from the SSL session, valid while ssl_ptr is).
-            let alpn = unsafe {
-                boringssl::c::SSL_get0_alpn_selected(ssl_ptr, &raw mut proto, &raw mut proto_len);
-                bun_core::ffi::slice(proto, proto_len as usize)
-            };
-            if alpn == b"h2" {
+            // SAFETY: the socket is open, and `ssl` is used for this one comparison.
+            let ssl = unsafe { socket.ssl_mut() };
+            if ssl.is_some_and(|ssl| ssl.alpn_selected() == b"h2") {
                 bun_core::scoped_log!(fetch, "ALPN negotiated h2 {}", BStr::new(self.url.href));
                 // This arm needs HttpSocket<true>, but the const-generic isn't
                 // unified here, so rebuild from the InternalSocket.
                 let tls_socket = uws::SocketTLS::from_any(socket.socket);
                 let ctx = self.get_ssl_ctx::<true>();
-                let session = h2::ClientSession::create(ctx, tls_socket, self);
+                // SAFETY: only the registry or the pool stores the session, and lets go of it when the socket closes.
+                let cell = unsafe { uws::SocketCell::new(tls_socket) };
+                let session = h2::ClientSession::create(ctx, cell, self);
                 Self::ssl_ctx_mut(ctx).register_h2(session.clone());
                 GenHttpContext::<true>::tag_as_h2(tls_socket, session.as_ptr());
                 self.resolve_pending_h2(PendingH2Resolution::H2(&session));
@@ -2110,15 +2072,18 @@ impl<'a> HTTPClient<'a> {
             && self.state.response_stage != ResponseStage::BodyChunk
     }
 
-    pub(crate) fn on_close(&mut self) -> ControlFlow<NextStep> {
+    pub(crate) fn on_close(&mut self, end: TransportEnd) -> ControlFlow<NextStep> {
         bun_core::scoped_log!(fetch, "Closed  {}\n", BStr::new(self.url.href));
 
         if self.signals.get(signals::Field::Aborted) {
             return self.fail(crate::Error::Aborted);
         }
-        self.proxy_tunnel = None;
+        let end = match self.proxy_tunnel.take() {
+            Some(tunnel) if tunnel.closes_over_unsent_request() => TransportEnd::Failed,
+            _ => end,
+        };
         if self.state.is_body_complete_on_close() {
-            if let Err(err) = self.end_body() {
+            if let Err(err) = self.end_body_on_close(end) {
                 return self.fail(err);
             }
             return Break(NextStep::Deliver);
@@ -3118,7 +3083,7 @@ impl<'a> HTTPClient<'a> {
                     Ok(has_backpressure) => Ok(has_backpressure),
                     Err(TunnelClosed) => {
                         drop(locked);
-                        return self.on_proxy_tunnel_close(socket);
+                        return self.on_proxy_tunnel_close(TransportEnd::Failed, socket);
                     }
                 }
             }
@@ -3187,7 +3152,7 @@ impl<'a> HTTPClient<'a> {
         if let Some(proxy) = &self.proxy_tunnel
             && let Err(TunnelClosed) = proxy.on_writable(socket.into(), lent_wrapper)
         {
-            return self.on_proxy_tunnel_close(socket);
+            return self.on_proxy_tunnel_close(TransportEnd::Failed, socket);
         }
 
         // Parked until the JS `checkServerIdentity` callback approves the peer
@@ -3353,7 +3318,7 @@ impl<'a> HTTPClient<'a> {
                                 Ok(written.map_err(|_| Error::ConnectionClosed)?.unwrap_or(0))
                             });
                             if closed {
-                                return self.on_proxy_tunnel_close(socket);
+                                return self.on_proxy_tunnel_close(TransportEnd::Failed, socket);
                             }
                             match status {
                                 crate::send_file::Status::Done => {
@@ -3850,8 +3815,11 @@ impl<'a> HTTPClient<'a> {
         if self.drop_abandoned_body() {
             return Ok(false);
         }
+        let unfinished = self.flags.unfinished_stream;
         if !self.decodes_in_passes() {
-            return self.state.process_body_buffer(is_final_chunk, usize::MAX);
+            return self
+                .state
+                .process_body_buffer(is_final_chunk, usize::MAX, unfinished);
         }
         // The resume that is due takes these bytes too.
         if self.holds_off_receiving() {
@@ -3871,7 +3839,9 @@ impl<'a> HTTPClient<'a> {
         }
         for _ in 0..WHOLE_BODY_PASSES_PER_TURN {
             let max_output = self.state.decoded_body.list.len() + budget;
-            let has_bytes = self.state.process_body_buffer(is_final_chunk, max_output)?;
+            let has_bytes =
+                self.state
+                    .process_body_buffer(is_final_chunk, max_output, unfinished)?;
             if !self.state.has_pending_compressed() || !self.signals.wants_whole_body() {
                 return Ok(has_bytes);
             }
@@ -3903,7 +3873,9 @@ impl<'a> HTTPClient<'a> {
         if self.state.flags.receive_paused
             || self.flags.upgrade_state == HTTPUpgradeState::Upgraded
             || !self.holds_off_receiving()
-            || socket.is_closed_or_has_error()
+            // Not `get_error()`: reading SO_ERROR clears it, and the reset would then look like a FIN.
+            || socket.is_closed()
+            || socket.is_shutdown()
         {
             return;
         }
@@ -3937,9 +3909,18 @@ impl<'a> HTTPClient<'a> {
     }
 
     /// The carrier ended the body with no bytes to go with it: a FIN, a tunnel's close, END_STREAM.
-    pub(crate) fn end_body(&mut self) -> crate::Result<()> {
-        self.state.flags.received_last_chunk = true;
+    fn end_body(&mut self, end: TransportEnd) -> crate::Result<()> {
+        self.state.end_body(end);
         self.process_received_body(true).map(drop)
+    }
+
+    /// For an HTTP/1 connection that closes.
+    pub(crate) fn end_body_on_close(&mut self, end: TransportEnd) -> crate::Result<()> {
+        // A reset that `send()` reported first reads as a FIN.
+        if !self.is_request_fully_sent() {
+            return self.end_body(TransportEnd::Failed);
+        }
+        self.end_body(end)
     }
 
     /// Decodes the next piece of a held body. Returns whether there is an update to send.
@@ -4215,8 +4196,12 @@ impl<'a> HTTPClient<'a> {
         Self::trace_received_chunk(self.tracing.as_deref(), incoming_data);
         if !self.drop_abandoned_body() {
             if self.state.encoding.is_compressed() {
-                self.state
-                    .decompress_bytes(incoming_data, true, usize::MAX)?;
+                self.state.decompress_bytes(
+                    incoming_data,
+                    true,
+                    usize::MAX,
+                    self.flags.unfinished_stream,
+                )?;
             } else {
                 self.state
                     .get_body_buffer()

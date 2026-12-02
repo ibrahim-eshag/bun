@@ -98,7 +98,7 @@
 #define LIBUS_SEND_BUFFER_LENGTH (1 << 14)
 /* Seconds between two timeout sweeps */
 #define LIBUS_TIMEOUT_GRANULARITY 4
-/* 32 byte padding of receive buffer ends */
+/* Without it mimalloc commits a page of 4 MiB for a receive buffer (MI_LARGE_MAX_OBJ_SIZE) */
 #define LIBUS_RECV_BUFFER_PADDING 32
 /* Guaranteed alignment of extension memory */
 #define LIBUS_EXT_ALIGNMENT 16
@@ -171,7 +171,6 @@ enum {
 /* Library types publicly available */
 struct us_socket_t;
 struct us_connecting_socket_t;
-struct us_timer_t;
 struct us_socket_group_t;
 struct us_socket_vtable_t;
 struct us_listen_socket_t;
@@ -233,28 +232,6 @@ struct us_udp_socket_t *us_create_udp_socket_from_fd(us_loop_r loop, void (*data
 
 /* This one is ugly, should be ext! not user */
 void *us_udp_socket_user(struct us_udp_socket_t *s);
-
-/* Public interfaces for timers. libuv (Windows) only — epoll/kqueue schedules
- * on bun.JSC.EventLoopTimer, no file descriptor or syscall. */
-#ifdef _WIN32
-
-/* Create a new high precision, low performance timer. May fail and return null */
-struct us_timer_t *us_create_timer(us_loop_r loop, int fallthrough, unsigned int ext_size);
-
-/* Returns user data extension for this timer */
-void *us_timer_ext(struct us_timer_t *timer);
-
-/* */
-void us_timer_close(struct us_timer_t *timer, int fallthrough);
-
-/* Arm a timer with a delay from now and eventually a repeat delay.
- * Specify 0 as repeat delay to disable repeating. Specify both 0 to disarm. */
-void us_timer_set(struct us_timer_t *timer, void (*cb)(struct us_timer_t *t), int ms, int repeat_ms);
-
-/* Returns the loop for this timer */
-struct us_loop_t *us_timer_loop(struct us_timer_t *t);
-
-#endif
 
 /* ──────────────────────────────────────────────────────────────────────────
  * Socket groups & dispatch
@@ -500,12 +477,14 @@ struct us_bun_socket_context_options_t {
     const char *ca_file_name;
     const char *ssl_ciphers;
     int ssl_prefer_low_memory_usage;
+    /* Sets X509_V_FLAG_PARTIAL_CHAIN on the context's certificate store. */
+    int allow_partial_trust_chain;
     const char * const *key;
-    unsigned int key_count;
+    size_t key_count;
     const char * const *cert;
-    unsigned int cert_count;
+    size_t cert_count;
     const char * const *ca;
-    unsigned int ca_count;
+    size_t ca_count;
     unsigned int secure_options;
     // Minimum/maximum TLS protocol version (TLS1_VERSION..TLS1_3_VERSION); 0 = unset/default.
     int ssl_min_version;
@@ -518,16 +497,14 @@ struct us_bun_socket_context_options_t {
     int session_timeout;
     /* PEM-encoded CRLs added to the context's X509_STORE (enables CRL checking). */
     const char * const *crl;
-    unsigned int crl_count;
-    /* Sets X509_V_FLAG_PARTIAL_CHAIN on the context's certificate store. */
-    int allow_partial_trust_chain;
-    /* `ca` is the process-wide default list: trusted, but not named in a CertificateRequest. */
-    int ca_is_default;
+    size_t crl_count;
     /* Colon-separated signature algorithm list applied via
      * SSL_CTX_set1_sigalgs_list. */
     const char *sigalgs;
     /* Colon-separated named-group list applied via SSL_CTX_set1_groups_list. */
     const char *ecdh_curve;
+    /* `ca` is the process-wide default list: trusted, but not named in a CertificateRequest. */
+    int ca_is_default;
 };
 
 enum create_bun_socket_error_t {
@@ -593,7 +570,7 @@ void *us_socket_session_sink(us_socket_r s);
 /* Public interfaces for loops */
 
 /* Returns a new event loop with user data extension */
-struct us_loop_t *us_create_loop(void *hint, void (*wakeup_cb)(us_loop_r loop),
+struct us_loop_t *us_create_loop(void (*wakeup_cb)(us_loop_r loop),
     void (*pre_cb)(us_loop_r loop), void (*post_cb)(us_loop_r loop), unsigned int ext_size);
 
 /* Frees the loop immediately */
@@ -602,16 +579,9 @@ void us_loop_free(us_loop_r loop) nonnull_fn_decl;
 /* Returns the loop user data extension */
 void *us_loop_ext(us_loop_r loop) nonnull_fn_decl;
 
-/* Blocks the calling thread and drives the event loop until no more non-fallthrough polls are scheduled */
-void us_loop_run(us_loop_r loop) nonnull_fn_decl;
-
-
 /* Signals the loop from any thread to wake up and execute its wakeup handler from the loop's own running thread.
  * This is the only fully thread-safe function and serves as the basis for thread safety */
 void us_wakeup_loop(us_loop_r loop) nonnull_fn_decl;
-
-/* Hook up timers in existing loop */
-void us_loop_integrate(us_loop_r loop) nonnull_fn_decl;
 
 /* Public interfaces for polls */
 
@@ -714,6 +684,8 @@ int us_socket_rejected_send_error(us_socket_r s) nonnull_fn_decl;
 unsigned int us_socket_ssl_spill_pending(us_socket_r s) nonnull_fn_decl;
 /* Whether some of that ciphertext was thrown away before the kernel took it, which happens when the connection ends. */
 int us_socket_ssl_spill_dropped(us_socket_r s) nonnull_fn_decl;
+/* us_socket_close() waits, with a deadline, for ciphertext to leave. A second forceful close drops it. */
+int us_socket_ssl_close_waits_for_spill(us_socket_r s) nonnull_fn_decl;
 
 struct us_socket_t *us_socket_close(us_socket_r s, int code, void *reason) __attribute__((nonnull(1)));
 /* Closes before it returns. A TLS socket first sends what the kernel takes now: its unsent ciphertext, then close_notify. */
@@ -758,7 +730,7 @@ int us_socket_get_error(us_socket_r s);
 /* A writable event's write made zero progress: does that prove the peer is
  * gone? On epoll/kqueue a writable event implies real send-buffer space, so
  * no progress means the send itself failed (EPIPE/ECONNRESET folded to 0) and
- * the answer is always yes. The libuv backend's completion model can deliver
+ * the answer is always yes. The IOCP backend's completion model can deliver
  * a writable completion for space the same loop iteration already refilled,
  * making a stall there routine backpressure, so it asks the kernel
  * (SO_ERROR, then a zero-byte send probe). */
@@ -770,9 +742,6 @@ int us_socket_delivered_bytes(us_socket_r s, uint64_t *bytes);
 /* Returns 1 and moves *mark forward if at least min_bytes were delivered since us_socket_delivered_bytes() read *mark. */
 int us_socket_delivered_since(us_socket_r s, uint64_t *mark, uint64_t min_bytes);
 
-void us_socket_ref(us_socket_r s);
-void us_socket_unref(us_socket_r s);
-
 void us_socket_nodelay(us_socket_r s, int enabled);
 int us_socket_keepalive(us_socket_r s, int enabled, unsigned int delay);
 /* IP type-of-service (IPv4 IP_TOS / IPv6 IPV6_TCLASS). set returns 0 or a
@@ -781,6 +750,9 @@ int us_socket_set_tos(us_socket_r s, int tos);
 int us_socket_get_tos(us_socket_r s);
 void us_socket_resume(us_socket_r s);
 void us_socket_pause(us_socket_r s);
+/* Pause and resume without the writable event that those ask for. */
+void us_socket_hold_reads(us_socket_r s);
+void us_socket_release_reads(us_socket_r s);
 #ifndef WIN32
 void us_socket_read_now(us_socket_r s);
 #endif
@@ -790,9 +762,9 @@ void us_socket_read_now(us_socket_r s);
 #endif
 
 /* Decide what eventing system to use by default */
-#if !defined(LIBUS_USE_EPOLL) && !defined(LIBUS_USE_LIBUV) && !defined(LIBUS_USE_GCD) && !defined(LIBUS_USE_KQUEUE) && !defined(LIBUS_USE_ASIO)
+#if !defined(LIBUS_USE_EPOLL) && !defined(LIBUS_USE_IOCP) && !defined(LIBUS_USE_GCD) && !defined(LIBUS_USE_KQUEUE) && !defined(LIBUS_USE_ASIO)
 #if defined(_WIN32)
-#define LIBUS_USE_LIBUV
+#define LIBUS_USE_IOCP
 #elif defined(__APPLE__) || defined(__FreeBSD__)
 #define LIBUS_USE_KQUEUE
 #else

@@ -11,7 +11,10 @@ import {
   tempDirWithFiles,
   tls as tlsCerts,
 } from "harness";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import net from "node:net";
+import { text } from "node:stream/consumers";
 
 test.concurrent("cloneable and transferable equals", async () => {
   const dir = tempDirWithFiles("bun-test", {
@@ -339,7 +342,7 @@ if (cluster.isPrimary) {
   expect(stdout).toContain("worker exit: 0");
 });
 
-test.skipIf(isWindows)("round-robin accepted sockets honor allowHalfOpen after the client's FIN", async () => {
+test("round-robin accepted sockets honor allowHalfOpen after the client's FIN", async () => {
   const dir = tempDirWithFiles("bun-test", {
     "main.ts": `
 const cluster = require("node:cluster");
@@ -483,6 +486,46 @@ if (cluster.isPrimary) {
   const { stdout } = await bunRun(joinP(dir, "main.ts"), bunEnv);
   expect(stdout).toContain("policy is SCHED_NONE: true");
   expect(stdout).toContain("listening workers: 2 distinct ports: 1");
+});
+
+// Every worker is woken for every connection. On Windows one that lost the race could wait inside accept().
+test("SCHED_NONE: the workers that do not get a connection go on running", async () => {
+  using dir = tempDir("cluster-shared-accept", {
+    "main.js": `
+const cluster = require("node:cluster");
+const net = require("node:net");
+const { once } = require("node:events");
+
+cluster.schedulingPolicy = cluster.SCHED_NONE;
+
+if (cluster.isPrimary) {
+  (async () => {
+    const workers = Array.from({ length: 2 }, () => cluster.fork());
+    const [[{ port }]] = await Promise.all(workers.map(worker => once(worker, "listening")));
+    for (let round = 0; round < 300; round++) {
+      const client = net.connect(port, "127.0.0.1");
+      await once(client, "connect");
+      const expected = client.localAddress + ":" + client.localPort;
+      const [seen] = await once(client, "data");
+      if (String(seen) !== expected) throw new Error(seen + " is not " + expected);
+      client.destroy();
+      await Promise.all(workers.map(worker => (worker.send("ping"), once(worker, "message"))));
+    }
+    console.log("done");
+    cluster.disconnect();
+  })();
+} else {
+  process.on("message", () => process.send("pong"));
+  net.createServer(socket => {
+    socket.on("error", () => {});
+    socket.end(socket.remoteAddress + ":" + socket.remotePort);
+  }).listen(0, "127.0.0.1");
+}
+`,
+  });
+  await using proc = Bun.spawn({ cmd: [bunExe(), "main.js"], cwd: String(dir), env: bunEnv, stderr: "inherit" });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect({ stdout: stdout.trim(), exitCode }).toEqual({ stdout: "done", exitCode: 0 });
 });
 
 test("SCHED_NONE: close() releases the shared handle so the worker can re-listen on the same port", async () => {
@@ -665,9 +708,10 @@ ${act}
   return { stdout: stdout.trim().split("\n"), stderr, exitCode };
 }
 const whenDisconnected = `
+const deadline = Date.now() + 120_000;
 const disconnected = new Promise(function poll(resolve) {
   if (require("node:fs").existsSync("disconnected")) resolve();
-  else setImmediate(poll, resolve);
+  else if (Date.now() < deadline) setImmediate(poll, resolve);
 });`;
 
 describe.concurrent("worker.disconnect() right after fork()", () => {
@@ -744,6 +788,58 @@ test.skipIf(isWindows).concurrent("a worker keeps a net.Server for a first liste
     stderr: "",
     exitCode: 0,
   });
+});
+
+test.skipIf(isWindows).concurrent("a worker keeps a net.Socket for a first listener that comes late", async () => {
+  const send = `
+  worker.send("before");
+  const net = require("node:net");
+  const server = net.createServer(socket => {
+    server.close();
+    worker.send("socket", socket);
+    worker.send("behind");
+    worker.disconnect();
+  });
+  server.listen(0, "127.0.0.1", () => {
+    net.connect(server.address().port, "127.0.0.1").on("data", data => events.unshift(String(data)));
+  });`;
+  const job = {
+    "job.js": `${whenDisconnected}
+    disconnected.then(() => {
+      process.on("message", (message, handle) => {
+        console.log(message);
+        handle?.end("written by the worker");
+      });
+    });`,
+  };
+  expect(await runWorker(send, job)).toEqual({
+    stdout: ["before", "socket", "behind", "written by the worker, disconnect, exit 0"],
+    stderr: "",
+    exitCode: 0,
+  });
+});
+
+test.concurrent.each([
+  ["a message", "undefined", "undefined"],
+  ["a message with a handle", "server", "Server"],
+])("an 'internalMessage' does not wait for a 'message' listener: %s", async (_, handle, received) => {
+  const send = `
+  const server = require("node:net").createServer().listen(0, "127.0.0.1", () => {
+    worker.send({ cmd: "NODE_example" }, ${handle}, () => server.close());
+  });`;
+  const job = {
+    "job.js": `
+    setTimeout(() => process.exit(1), 120_000);
+    process.on("internalMessage", (message, handle) => {
+      if (message.cmd !== "NODE_example") return;
+      console.log(String(handle?.constructor.name));
+      process.exit(0);
+    });`,
+  };
+  const result = await runWorker(send, job);
+  // node:net loads node:cluster. On Windows its 'online' still waits behind the ack when the worker exits.
+  result.stdout = result.stdout.map(line => line.replace("online, ", ""));
+  expect(result).toEqual({ stdout: [received, "disconnect, exit 0"], stderr: "", exitCode: 0 });
 });
 
 test.concurrent("a worker whose primary closed the channel exits when it loads node:cluster", async () => {
@@ -1785,11 +1881,9 @@ describe.each(["SCHED_RR", "SCHED_NONE"])("%s: a worker can't take a descriptor 
   });
 });
 
-test.skipIf(isWindows)(
-  "round-robin: RST-while-queued handle is dropped, not shipped stale",
-  async () => {
-    using dir = tempDir("cluster-rst-queued", {
-      "main.ts": `
+test("round-robin: RST-while-queued handle is dropped, not shipped stale", async () => {
+  using dir = tempDir("cluster-rst-queued", {
+    "main.ts": `
 const cluster = require("node:cluster");
 const net = require("node:net");
 if (cluster.isPrimary) {
@@ -1824,20 +1918,18 @@ if (cluster.isPrimary) {
   server.listen(0, "127.0.0.1");
 }
 `,
-    });
-    await using proc = Bun.spawn({
-      cmd: [bunExe(), "main.ts"],
-      env: bunEnv,
-      cwd: String(dir),
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-    expect({ stdout: stdout.trim(), stderr }).toEqual({ stdout: "worker got: REAL", stderr: expect.any(String) });
-    expect(exitCode).toBe(0);
-  },
-  30_000,
-);
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "main.ts"],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout: stdout.trim(), stderr }).toEqual({ stdout: "worker got: REAL", stderr: expect.any(String) });
+  expect(exitCode).toBe(0);
+}, 30_000);
 
 test("round-robin worker closes a server.blockList peer silently, like node", async () => {
   using dir = tempDir("cluster-blocklist", {
@@ -2047,11 +2139,9 @@ if (cluster.isPrimary) {
   expect(exitCode).toBe(0);
 }, 30_000);
 
-test.skipIf(isWindows)(
-  "worker death mid-handoff redistributes the connection to another worker",
-  async () => {
-    using dir = tempDir("cluster-mid-handoff", {
-      "main.ts": `const cluster = require("node:cluster");
+test("worker death mid-handoff redistributes the connection to another worker", async () => {
+  using dir = tempDir("cluster-mid-handoff", {
+    "main.ts": `const cluster = require("node:cluster");
 const net = require("node:net");
 if (cluster.isPrimary) {
   // One shared round-robin handle on a pre-picked port. "die" registers first, so the first connection
@@ -2082,20 +2172,18 @@ if (cluster.isPrimary) {
   server.listen(+process.env.PORT, "127.0.0.1");
 }
 `,
-    });
-    await using proc = Bun.spawn({
-      cmd: [bunExe(), "main.ts"],
-      env: bunEnv,
-      cwd: String(dir),
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-    expect({ stdout: stdout.trim(), stderr }).toEqual({ stdout: "live got: hi", stderr: expect.any(String) });
-    expect(exitCode).toBe(0);
-  },
-  30_000,
-);
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "main.ts"],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout: stdout.trim(), stderr }).toEqual({ stdout: "live got: hi", stderr: expect.any(String) });
+  expect(exitCode).toBe(0);
+}, 30_000);
 
 test("round-robin newconn reaches the worker's internalMessage listener via the handle slot", async () => {
   // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/cluster/utils.js#L33-L49
@@ -2592,4 +2680,69 @@ test.skipIf(!isIPv6()).concurrent.each([
     stderr: "",
     exitCode: 0,
   });
+});
+
+// The test writes the wire format of a POSIX socket to the channel. Windows frames what goes through its pipe.
+test.concurrent.skipIf(isWindows)("the channel closes while a worker replays the messages it queued", async () => {
+  using dir = tempDir("cluster-close-in-replay", {
+    "index.js": `
+      process.on("message", () => {
+        process.on("internalMessage", ({ act }) => {
+          console.log(act);
+          if (act !== "second") return;
+          const { promise, resolve } = Promise.withResolvers();
+          process.once("disconnect", resolve);
+          require("bun:internal-for-testing").runEventLoopUntil(promise);
+        });
+        require("node:cluster");
+        console.log("replayed");
+      });
+    `,
+  });
+  const proc = spawn(bunExe(), ["index.js"], {
+    env: { ...bunEnv, NODE_CHANNEL_FD: "3", NODE_CHANNEL_SERIALIZATION_MODE: "json", NODE_UNIQUE_ID: "1" },
+    cwd: String(dir),
+    stdio: ["ignore", "pipe", "pipe", "pipe"],
+  });
+  try {
+    const channel = proc.stdio[3] as net.Socket;
+    // ECONNRESET if the worker crashes, which its output says better.
+    channel.on("error", () => {}).resume();
+    channel.write('\x02{"act":"disconnect"}\n\x02{"act":"second"}\n\x02{"act":"third"}\n"load node:cluster"\n');
+    const [stdout, stderr, exit] = await Promise.all([text(proc.stdout!), text(proc.stderr!), once(proc, "exit")]);
+    expect({ stdout, stderr }).toEqual({ stdout: "disconnect\nsecond\nreplayed\n", stderr: "" });
+    expect(exit).toEqual([0, null]);
+  } finally {
+    proc.kill();
+  }
+});
+
+test.concurrent("a Worker thread that sets up node:cluster does not take the messages of its process", async () => {
+  using dir = tempDir("cluster-in-worker-thread", {
+    "index.js": `
+      const { Worker, isMainThread } = require("node:worker_threads");
+      const cluster = require("node:cluster");
+      if (!isMainThread) {
+        cluster._setupWorker();
+      } else if (cluster.isPrimary) {
+        const worker = cluster.fork();
+        worker.on("listening", () => worker.disconnect());
+        worker.on("exit", (code, signal) => console.log("exit", code, signal));
+      } else {
+        new Worker(__filename, { env: { ...process.env, NODE_UNIQUE_ID: "1" } }).on("exit", () => {
+          require("node:net").createServer().listen(0, "127.0.0.1", () => console.log("listening"));
+        });
+      }
+    `,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "--no-orphans", "index.js"],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr }).toEqual({ stdout: "listening\nexit 0 null\n", stderr: "" });
+  expect(exitCode).toBe(0);
 });

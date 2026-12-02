@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 83b3da1d0878c907dc87c9df29a6a7f004b768d002107fce9b9944a55a4fbc73.
+// Written against that file with the SHA-256 4bf2e7f08f810d6a4e5f5af359eead15f362d785bc854cf8b30c4eeffa0dbb9e.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -515,6 +515,7 @@ interface UVErrnos {
   UV_EINVAL: number;
   UV_EISCONN: number;
   UV_ENOBUFS: number;
+  UV_ENOMEM: number;
   UV_EPIPE: number;
   UV_ETIMEDOUT: number;
 }
@@ -3086,7 +3087,8 @@ Socket.prototype._write = function _write(
     // https://github.com/nodejs/node/blob/v26.5.0/lib/internal/stream_base_commons.js#L158-L159
     // Node still holds the descriptor of a peer that hung up, so its write fails with EPIPE.
     const err = new ErrnoException(this[kHungUp] && status === uv().UV_EBADF ? uv().UV_EPIPE : status, "write");
-    if (endsWithoutError(this)) process.nextTick(callback, err);
+    // The connection has not failed where memory ran out.
+    if (status !== uv().UV_ENOMEM && endsWithoutError(this)) process.nextTick(callback, err);
     else callback(err);
   } else if (this.encrypted && !this[kSharesWrites]) {
     // A TLS write is never done in the same call in Node, so writableLength counts it until the next tick (test-tls-buffersize.js).
@@ -3362,7 +3364,7 @@ function internalConnect(
   $debug("connect: attempting to connect to %s:%d (addressType: %d)", address, port, addressType);
   self.emit("connectionAttempt", address, port, addressType);
   // A listener may destroy() the socket. Connecting now would open a handle with no owner.
-  if (!self.connecting) return;
+  if (self.destroyed) return;
 
   if (addressType === 6 || addressType === 4) {
     if (self.blockList?.check(address, `ipv${addressType}`)) {
@@ -3452,7 +3454,7 @@ function internalConnectMultiple(context: ConnectMultipleContext, canceled?: boo
 
   $debug("connect/multiple: attempting to connect to %s:%d (addressType: %d)", address, port, addressType);
   self.emit("connectionAttempt", address, port, addressType);
-  if (!self.connecting) return;
+  if (self.destroyed) return;
 
   // const req = new TCPConnectWrap();
   const req: ConnectReq = {};

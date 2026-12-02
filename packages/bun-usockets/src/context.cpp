@@ -26,6 +26,8 @@
 #include <netinet/in.h>
 #endif
 #define CONCURRENT_CONNECTIONS 4
+/* Staggered dial: stop opening new addresses on the timer while this many are still pending. */
+#define MAX_PENDING_CONNECTIONS 6
 
 /* Defined in Rust (src/uws_sys/SocketKind.rs) so the ordinal tracks the enum. */
 extern "C" const unsigned char BUN_SOCKET_KIND_BUN_SOCKET_TCP;
@@ -85,8 +87,7 @@ void us_socket_group_close_all_ex(struct us_socket_group_t *group, int also_list
     }
 
     /* A close handler can tick the loop (waitForPromise). Bump tick_depth so
-     * that nested tick doesn't free the sockets closed here while this loop and
-     * Listener.stop still read them. */
+     * that nested tick doesn't free the sockets closed here while this loop still reads them. */
     loop->data.tick_depth++;
 
     if (also_listeners) {
@@ -414,7 +415,9 @@ struct us_listen_socket_t *us_socket_group_listen_fd(struct us_socket_group_t *g
      * the fd (it may be its stdio), and a non-socket must come back untouched. */
     if (listen(fd, backlog > 0 ? backlog : 512)) {
         int listen_err = LIBUS_ERR;
-        if (!bsd_socket_listen_error_is_benign(fd)) {
+        /* Windows rejects listen() on a duplicate of an already-listening socket, where POSIX
+         * no-ops it; cluster workers each listen on their own dup of one shared fd. */
+        if (!bsd_socket_is_listening(fd)) {
             *error = listen_err;
             return 0;
         }
@@ -428,6 +431,9 @@ struct us_listen_socket_t *us_socket_group_listen_fd(struct us_socket_group_t *g
         *error = LIBUS_ERR;
         return 0;
     }
+#ifdef _WIN32
+    us_internal_poll_set_shared(p);
+#endif
 
     struct us_listen_socket_t *ls = (struct us_listen_socket_t *) p;
     us_internal_init_listen_socket(ls, group, kind, ssl_ctx, options, socket_ext_size);
@@ -468,7 +474,7 @@ void us_listen_socket_close(struct us_listen_socket_t *ls) {
         struct us_socket_group_t *group = ls->accept_group;
         struct us_loop_t *loop = s->group->loop;
         us_poll_stop((struct us_poll_t *) s, loop);
-        us_internal_poll_close_fd((struct us_poll_t *) s);
+        bsd_close_socket(us_poll_fd((struct us_poll_t *) s));
 
         us_internal_listen_socket_ssl_free(ls);
 
@@ -603,11 +609,7 @@ void *us_socket_group_connect(struct us_socket_group_t *group, unsigned char kin
     c->port = port;
     us_internal_socket_group_link_connecting_socket(group, c);
 
-#ifdef _WIN32
-    loop->uv_loop->active_handles++;
-#else
     loop->num_polls++;
-#endif
 
     Bun__addrinfo_set(ai_req, c);
 
@@ -641,36 +643,42 @@ struct us_socket_t *us_socket_group_connect_unix(struct us_socket_group_t *group
     return connect_socket;
 }
 
-static int start_connections(struct us_connecting_socket_t *c, int count) {
-    int opened = 0;
+/* Open a non-blocking connect to `ai` and link it as one of c's attempts; 0 if it could not be opened. */
+static int start_one(struct us_connecting_socket_t *c, struct addrinfo *ai) {
     struct us_socket_group_t *group = c->group;
     struct us_loop_t *loop = group->loop;
+    struct sockaddr_storage addr;
+    init_addr_with_port(ai, c->port, &addr);
+    /* The deferred-DNS path does not carry a local binding. */
+    us_fd_t connect_socket_fd = bsd_create_connect_socket(&addr, NULL);
+    if (!connect_socket_fd) {
+        if (!c->last_candidate_error) c->last_candidate_error = LIBUS_ERR;
+        return 0;
+    }
+    struct us_socket_t *s = (struct us_socket_t *) us_internal_start_poll(loop, std::move(connect_socket_fd), POLL_TYPE_SEMI_SOCKET,
+                                                                          sizeof(struct us_socket_t) + c->socket_ext_size, LIBUS_SOCKET_WRITABLE);
+    if (!s) {
+        if (!c->last_candidate_error) c->last_candidate_error = LIBUS_ERR;
+        return 0;
+    }
+    us_internal_socket_init(s, group, c->kind, c->options & LIBUS_SOCKET_ALLOW_HALF_OPEN);
+    s->timeout = c->timeout;
+
+    us_internal_socket_group_link_socket(group, s);
+
+    memcpy((void *)(s + 1), (void *)(c + 1), c->socket_ext_size);
+
+    s->connect_next = c->connecting_head;
+    c->connecting_head = s;
+    s->connect_state = c;
+    c->pending_attempts++;
+    return 1;
+}
+
+static int start_connections(struct us_connecting_socket_t *c, int count) {
+    int opened = 0;
     for (; c->addrinfo_head != NULL && opened < count; c->addrinfo_head = c->addrinfo_head->ai_next) {
-        struct sockaddr_storage addr;
-        init_addr_with_port(c->addrinfo_head, c->port, &addr);
-        /* The deferred-DNS path does not carry a local binding. */
-        us_fd_t connect_socket_fd = bsd_create_connect_socket(&addr, NULL);
-        if (!connect_socket_fd) {
-            c->last_candidate_error = LIBUS_ERR;
-            continue;
-        }
-        struct us_socket_t *s = (struct us_socket_t *) us_internal_start_poll(loop, std::move(connect_socket_fd), POLL_TYPE_SEMI_SOCKET,
-                                                                              sizeof(struct us_socket_t) + c->socket_ext_size, LIBUS_SOCKET_WRITABLE);
-        if (!s) {
-            c->last_candidate_error = LIBUS_ERR;
-            continue;
-        }
-        ++opened;
-        us_internal_socket_init(s, group, c->kind, c->options & LIBUS_SOCKET_ALLOW_HALF_OPEN);
-        s->timeout = c->timeout;
-
-        us_internal_socket_group_link_socket(group, s);
-
-        memcpy((void *)(s + 1), (void *)(c + 1), c->socket_ext_size);
-
-        s->connect_next = c->connecting_head;
-        c->connecting_head = s;
-        s->connect_state = c;
+        opened += start_one(c, c->addrinfo_head);
     }
     return opened;
 }
@@ -682,10 +690,96 @@ static void us_internal_connecting_socket_exhausted(struct us_connecting_socket_
     us_connecting_socket_close(c);
 }
 
+/* ── Staggered dial (BUN_CONFIG_CONNECT_ATTEMPT_DELAY_MS, RFC 8305 §5) ──────
+ * One address at a time: the next one starts when the previous attempt fails or
+ * after attempt_delay_ms, whichever is first. Attempts already started keep
+ * racing and the first to connect wins, as in the parallel dial. */
+
+static struct addrinfo *take_next_address(struct us_connecting_socket_t *c) {
+    if (!c->next_address) {
+        c->next_address = c->next_of_other_family;
+        c->next_of_other_family = NULL;
+    }
+    struct addrinfo *ai = c->next_address;
+    if (ai) {
+        /* The lead may be further down the list than others of its family. */
+        struct addrinfo *next = ai == c->lead ? c->addrinfo_head : ai->ai_next;
+        while (next && (next == c->lead || next->ai_family != ai->ai_family)) {
+            next = next->ai_next;
+        }
+        c->next_address = c->next_of_other_family;
+        c->next_of_other_family = next;
+    }
+    return ai;
+}
+
+/* Open the next address that can be opened; arm the delay if any remain after it.
+ * 0 if none could be opened (the list is then exhausted). Never dispatches. */
+static int start_next_attempt(struct us_connecting_socket_t *c) {
+    struct addrinfo *ai;
+    c->next_attempt_ns = 0;
+    c->due_iteration = 0;
+    while ((ai = take_next_address(c)) != NULL) {
+        if (start_one(c, ai)) {
+            if (c->next_address || c->next_of_other_family) {
+                c->next_attempt_ns = (long long) us_internal_monotonic_ns() + (long long) c->attempt_delay_ms * 1000000LL;
+                us_internal_loop_arm_connect_deadline(c->group->loop, c->next_attempt_ns);
+            }
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int same_address(const struct sockaddr_storage *a, const struct addrinfo *ai) {
+    if (a->ss_family != ai->ai_family) return 0;
+    if (ai->ai_family == AF_INET) {
+        return ((const struct sockaddr_in *) a)->sin_addr.s_addr == ((const struct sockaddr_in *) ai->ai_addr)->sin_addr.s_addr;
+    }
+    return memcmp(&((const struct sockaddr_in6 *) a)->sin6_addr, &((const struct sockaddr_in6 *) ai->ai_addr)->sin6_addr, sizeof(struct in6_addr)) == 0;
+}
+
+/* The entry to dial first given the address that connected last time: that
+ * address if still listed, else the first of its family, else the first. */
+static struct addrinfo *pick_lead(struct addrinfo *head, const struct sockaddr_storage *last) {
+    struct addrinfo *family_match = NULL;
+    for (struct addrinfo *ai = head; ai; ai = ai->ai_next) {
+        if (same_address(last, ai)) return ai;
+        if (!family_match && ai->ai_family == last->ss_family) family_match = ai;
+    }
+    return family_match ? family_match : head;
+}
+
+void us_internal_connect_sweep(struct us_loop_t *loop) {
+    long long now = (long long) us_internal_monotonic_ns();
+    long long next = -1;
+    for (struct us_socket_group_t *group = loop->data.head; group; group = group->next) {
+        for (struct us_connecting_socket_t *c = group->head_connecting_sockets; c; c = c->next_pending) {
+            if (!c->next_attempt_ns || c->closed) continue;
+            if (c->next_attempt_ns <= now) {
+                if (!c->connecting_head || c->pending_attempts >= MAX_PENDING_CONNECTIONS) {
+                    /* Leave it to after_open, which starts the next address when an
+                     * attempt fails and, unlike the sweep, may close c. */
+                    c->next_attempt_ns = 0;
+                } else if (!c->due_iteration || c->due_iteration == loop->data.iteration_nr) {
+                    /* The delay may have run out inside a handler, after the last poll:
+                     * poll once more so an attempt that connected meanwhile is seen first. */
+                    c->due_iteration = loop->data.iteration_nr;
+                } else {
+                    start_next_attempt(c);
+                }
+            }
+            if (c->next_attempt_ns && (next < 0 || c->next_attempt_ns < next)) next = c->next_attempt_ns;
+        }
+    }
+    loop->data.connect_next_tick_ns = -1;
+    if (next >= 0) us_internal_loop_arm_connect_deadline(loop, next);
+}
+
 void us_internal_socket_after_resolve(struct us_connecting_socket_t *c) {
     /* close_all() may have run between the DNS thread queuing this callback and
      * us reaching it; c->group is NULL'd at close so it can't be touched. The
-     * keep-alive (num_polls/active_handles) was already balanced by the close
+     * keep-alive (num_polls) was already balanced by the close
      * path's Bun__addrinfo_cancel branch. */
     c->pending_resolve_callback = 0;
     if (c->closed) {
@@ -698,11 +792,7 @@ void us_internal_socket_after_resolve(struct us_connecting_socket_t *c) {
     }
 
     struct us_socket_group_t *group = c->group;
-#ifdef _WIN32
-    group->loop->uv_loop->active_handles--;
-#else
     group->loop->num_polls--;
-#endif
     struct addrinfo_result result = Bun__addrinfo_getRequestResult(c->addrinfo_req);
     if (result.error) {
         /* Preserve the getaddrinfo failure so the connect-error callback can
@@ -718,7 +808,24 @@ void us_internal_socket_after_resolve(struct us_connecting_socket_t *c) {
 
     c->addrinfo_head = &result.entries->info;
 
-    int opened = start_connections(c, CONCURRENT_CONNECTIONS);
+    int opened;
+    int delay_ms = Bun__addrinfo_attemptDelayMs();
+    if (delay_ms > 0 && c->addrinfo_head && c->addrinfo_head->ai_next) {
+        c->attempt_delay_ms = delay_ms;
+        /* The list is in the result order with families interleaved; lead
+         * with what connected last time through this cache entry, if recorded. */
+        struct sockaddr_storage last;
+        c->lead = Bun__addrinfo_getLastAddress(c->addrinfo_req, &last) ? pick_lead(c->addrinfo_head, &last) : c->addrinfo_head;
+        c->next_address = c->lead;
+        struct addrinfo *other = c->addrinfo_head;
+        while (other && other->ai_family == c->lead->ai_family) {
+            other = other->ai_next;
+        }
+        c->next_of_other_family = other;
+        opened = start_next_attempt(c);
+    } else {
+        opened = start_connections(c, CONCURRENT_CONNECTIONS);
+    }
     if (opened == 0) {
         us_internal_connecting_socket_exhausted(c);
     }
@@ -726,34 +833,10 @@ void us_internal_socket_after_resolve(struct us_connecting_socket_t *c) {
 
 void us_internal_socket_after_open(struct us_socket_t *s, int error) {
     struct us_connecting_socket_t *c = s->connect_state;
-    #if _WIN32
-    if (error == 0) {
-        if (recv(us_poll_fd((struct us_poll_t*)s), NULL, 0, MSG_PUSH_IMMEDIATE) == SOCKET_ERROR) {
-            error = WSAGetLastError();
-            switch (error) {
-                case WSAEWOULDBLOCK:
-                case WSAEINTR: {
-                    error = 0;
-                    break;
-                }
-                default: {
-                    /* The probe only says the socket is not connected
-                     * (WSAENOTCONN); SO_ERROR has why the connect failed. */
-                    int so_error = us_socket_get_error(s);
-                    if (so_error > 0) {
-                        error = so_error;
-                    } else if (error == WSAENOTCONN) {
-                        error = LIBUS_ECONNREFUSED;
-                    }
-                    break;
-                }
-            }
-        }
-    }
-    #endif
     if (error) {
         if (c) {
-            c->last_candidate_error = error;
+            /* The host answered, which says more than an address that can't be reached. */
+            if (c->last_candidate_error != LIBUS_ECONNREFUSED) c->last_candidate_error = error;
             for (struct us_socket_t **next = &c->connecting_head; *next; next = &(*next)->connect_next) {
                 if (*next == s) {
                     *next = s->connect_next;
@@ -761,9 +844,11 @@ void us_internal_socket_after_open(struct us_socket_t *s, int error) {
                 }
             }
             us_socket_close(s, LIBUS_SOCKET_CLOSE_CODE_CONNECTION_RESET, 0);
+            c->pending_attempts--;
 
             /* Replace the failed attempt right away. The ones still pending may be black holes. */
-            int opened = start_connections(c, c->connecting_head == NULL ? CONCURRENT_CONNECTIONS : 1);
+            int opened = c->attempt_delay_ms ? start_next_attempt(c)
+                                             : start_connections(c, c->connecting_head == NULL ? CONCURRENT_CONNECTIONS : 1);
             if (opened == 0 && c->connecting_head == NULL) {
                 us_internal_connecting_socket_exhausted(c);
             }
@@ -785,6 +870,13 @@ void us_internal_socket_after_open(struct us_socket_t *s, int error) {
             /* Attach TLS now that we know which candidate won. */
             if (c->ssl_ctx) {
                 us_internal_ssl_attach(s, c->ssl_ctx, 1, NULL, NULL);
+            }
+            if (c->attempt_delay_ms) {
+                /* Zeroed: getpeername fills only the family's prefix, and Rust copies all of it. */
+                struct bsd_addr_t won = {};
+                if (bsd_remote_addr(us_poll_fd(&s->p), &won) == 0) {
+                    Bun__addrinfo_setLastAddress(c->addrinfo_req, &won.mem);
+                }
             }
             Bun__addrinfo_freeRequest(c->addrinfo_req, 0);
             us_connecting_socket_free(c);

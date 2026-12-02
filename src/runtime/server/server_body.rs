@@ -17,6 +17,7 @@ use crate::socket::listener::Connections;
 use crate::webcore::BlobExt;
 use crate::webcore::body::Value as BodyValue;
 use crate::webcore::fetch as Fetch;
+use crate::webcore::fetch::request_init::HeadersInit;
 use crate::webcore::response::HeadersRef;
 use crate::webcore::{AbortSignal, AnyBlob, Blob, FetchHeaders, Request, Response, request};
 use ::bstr::BStr;
@@ -42,7 +43,7 @@ use bun_resolver::fs::FileSystem;
 use bun_standalone_graph::StandaloneModuleGraph;
 use bun_sys as sys;
 use bun_url::URL;
-use bun_uws::{self as uws, AnyWebSocket, ResponseKind, WebSocketUpgradeContext};
+use bun_uws::{self as uws, ResponseKind, WebSocketUpgradeContext};
 use bun_uws_sys as uws_sys;
 use bun_wyhash::hash;
 
@@ -865,10 +866,7 @@ fn copy_url_and_headers_of_mux_request(
     req: &uws::AnyRequest,
     is_https: bool,
 ) {
-    // SAFETY: create_from_h3 returns a +1-ref FetchHeaders; adopt into RAII wrapper.
-    request_object.set_fetch_headers(Some(unsafe {
-        crate::webcore::response::HeadersRef::adopt(FetchHeaders::create_from_h3(req.as_ptr()))
-    }));
+    request_object.set_fetch_headers(Some(HeadersRef::create_from_h3(req.as_ptr())));
     let prefix: Option<Vec<u8>> = req
         .header(b"host")
         .filter(|host| Request::is_valid_host_header(host))
@@ -933,9 +931,9 @@ impl<const SSL: bool, const DEBUG: bool> uws_sys::web_socket::WebSocketUpgradeSe
     /// `this` is the user data registered with `app.ws(..)`: a `*mut UserRoute<SSL, DEBUG>` for `id == 1`, a `*mut Self` for `id == 0`.
     unsafe fn on_websocket_upgrade(
         this: *mut Self,
-        res: *mut uws_sys::NewAppResponse<SSL>,
+        res: &mut uws_sys::NewAppResponse<SSL>,
         req: &mut uws_sys::Request,
-        upgrade_ctx: &mut WebSocketUpgradeContext,
+        upgrade_ctx: &WebSocketUpgradeContext,
         id: usize,
     ) {
         let (req, resp) = (
@@ -966,12 +964,9 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
         super::AnyServer::from(std::ptr::from_ref::<Self>(self))
     }
 
-    /// Shared `&JSGlobalObject` accessor (struct stores it as `*const`).
     #[inline(always)]
     fn global(&self) -> GlobalRef {
-        // `global_this` is set in `init()`; non-null and valid for the
-        // server's lifetime (LIFETIMES.tsv: STATIC).
-        GlobalRef::from(bun_opaque::opaque_deref(self.global_this))
+        self.global_this
     }
 
     /// `&mut` accessor for the live uws App. Only call from paths where the
@@ -1023,7 +1018,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
         extern "C" fn thunk<const SSL: bool, const DEBUG: bool>(
             user_data: *mut c_void,
             _ssl: c_int,
-            socket: *mut uws_sys::us_socket_t,
+            socket: &uws_sys::us_socket_t,
             error_code: u8,
             raw_packet: *mut u8,
             raw_packet_len: c_int,
@@ -1036,11 +1031,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
             } else {
                 &[]
             };
-            crate::dispatch::fold(this.on_client_error_callback(
-                bun_opaque::opaque_deref_mut(socket),
-                error_code,
-                packet,
-            ));
+            crate::dispatch::fold(this.on_client_error_callback(socket, error_code, packet));
         }
         bun_opaque::opaque_deref_mut(app)
             .on_client_error(thunk::<SSL, DEBUG>, self.as_ctx_ptr().cast::<c_void>());
@@ -1048,7 +1039,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
 
     pub(crate) fn on_client_error_callback(
         &self,
-        socket: &mut uws::Socket,
+        socket: &uws::Socket,
         error_code: u8,
         raw_packet: &[u8],
     ) -> JsResult<()> {
@@ -1065,7 +1056,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
             let node_socket = jsc::from_js_host_call(&global, || {
                 Bun__getOrCreateNodeHTTPServerSocket(
                     is_ssl,
-                    std::ptr::from_mut(socket).cast::<c_void>(),
+                    socket.as_mut_ptr().cast::<c_void>(),
                     &global,
                     self.node_socket_config_ptr(),
                 )
@@ -1200,7 +1191,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
             return Ok(0);
         }
 
-        Ok(self.app_mut().num_subscribers(topic.slice()))
+        Ok(self.app_mut().web_sockets().num_subscribers(topic.slice()))
     }
 
     pub(crate) fn publish(
@@ -1237,9 +1228,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
         let Some(app) = self.app() else {
             return Ok(JSValue::js_number(0.0));
         };
-        let status = AnyWebSocket::publish_with_options(
-            SSL,
-            app.cast::<c_void>(),
+        let status = bun_opaque::opaque_deref_mut(app).web_sockets().publish(
             topic.slice(),
             bytes.slice(),
             payload.opcode(),
@@ -1377,8 +1366,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
         let mut cookies_to_write = upgrader.cookies.replace(None);
 
         let mut upgraded: JsResult<bool> = Ok(false);
-        // Cork once for the whole 101 response. `HttpResponse::upgrade()` transfers the cork to
-        // the WebSocket and then releases it.
+        // Cork once for the whole 101 response. `upgrade()` releases the cork.
         resp.corked(|| {
             if options.headers.is_some() || cookies_to_write.is_some() {
                 resp.write_status(b"101 Switching Protocols");
@@ -1422,7 +1410,8 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
                 options.data,
                 signal,
                 super::server_web_socket::Flags::default(),
-            );
+            )
+            .payload_guard();
             options.data.ensure_still_alive();
 
             resp.clear_aborted();
@@ -1436,20 +1425,14 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
             upgrader.reclaim_promise_cell();
             drop(detached);
 
-            if resp
-                .upgrade(
-                    ws,
-                    sec_websocket_key.slice(),
-                    sec_websocket_protocol,
-                    sec_websocket_extensions.slice(),
-                    // S008: `WebSocketUpgradeContext` is an `opaque_ffi!` ZST, safe
-                    // deref; `UpgradeState::Pending` documents who keeps it alive.
-                    Some(bun_opaque::opaque_deref_mut(upgrade_ctx.as_ptr())),
-                )
-                .is_null()
-            {
-                // SAFETY: `ws` is stored inline in its JS wrapper, which it keeps alive. uWS never stored it.
-                unsafe { &*ws }.discard_unopened();
+            if !resp.upgrade(
+                ws.as_ptr(),
+                sec_websocket_key.slice(),
+                sec_websocket_protocol,
+                sec_websocket_extensions.slice(),
+                &upgrade_ctx,
+            ) {
+                ws.discard_unopened();
                 return;
             }
             upgraded = Ok(true);
@@ -1535,10 +1518,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
                 .with_mut(|config| config.on_error = new_config.on_error);
         }
 
-        if let Some(mut ws) = new_config.websocket.take() {
-            ws.handler
-                .flags
-                .set(super::web_socket_server_context::HandlerFlags::SSL, SSL);
+        if let Some(ws) = new_config.websocket.take() {
             self.config.with_mut(|config| config.websocket = Some(ws));
             self.write_ws_handler_slots(server_js, global);
         }
@@ -1751,7 +1731,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
                 }
 
                 if let Some(headers_) = init.fast_get(global, jsc::BuiltinName::Headers)? {
-                    headers = HeadersRef::from_init_value(global, headers_)?;
+                    headers = HeadersInit::copy_from_js(global, headers_)?;
                 }
 
                 if let Some(body__) = init.fast_get(global, jsc::BuiltinName::Body)? {
@@ -1861,8 +1841,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
         };
 
         if let Some(listener) = self.listener() {
-            // S008: `app::ListenSocket<SSL>` is a ZST opaque — safe deref.
-            if let Some(p) = bun_opaque::opaque_deref_mut(listener).get_local_port() {
+            if let Some(p) = listener.get_local_port() {
                 return Some(p);
             }
         }
@@ -1898,12 +1877,10 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
         };
 
         if let Some(listener) = self.listener() {
-            // S008: `app::ListenSocket<SSL>` is a ZST opaque — safe deref.
-            let listener = bun_opaque::opaque_deref_mut(listener);
             port = listener.get_local_port().unwrap_or(port);
 
             let mut buf = [0u8; 64];
-            let Some(address_bytes) = listener.socket().local_address(&mut buf) else {
+            let Ok(address_bytes) = listener.get_local_address(&mut buf) else {
                 return Ok(JSValue::NULL);
             };
             let addr = match SocketAddress::init(address_bytes, port) {
@@ -1950,11 +1927,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
         };
         if let Some(listener) = self.listener() {
             let mut buf = [0u8; 1024];
-            // S008: `app::ListenSocket<SSL>` is a ZST opaque — safe deref.
-            if let Some(addr) = bun_opaque::opaque_deref_mut(listener)
-                .socket()
-                .remote_address(&mut buf[..1024])
-            {
+            if let Some(addr) = listener.remote_address(&mut buf[..1024]) {
                 if !addr.is_empty() {
                     return bun_string_jsc::create_utf8_for_js(global, addr);
                 }
@@ -2096,7 +2069,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
         user_route: &UserRoute<SSL, DEBUG>,
         req: uws::AnyRequest,
         resp: uws::AnyResponse,
-        upgrade_ctx: Option<&mut WebSocketUpgradeContext>,
+        upgrade_ctx: Option<&WebSocketUpgradeContext>,
     ) {
         let this = user_route.server;
         debug_assert!(!this.is_null());
@@ -2149,7 +2122,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
         this: *mut Self,
         req: uws::AnyRequest,
         resp: uws::AnyResponse,
-        upgrade_ctx: Option<&mut WebSocketUpgradeContext>,
+        upgrade_ctx: Option<&WebSocketUpgradeContext>,
     ) {
         // SAFETY: `this` is the live server registered as the route's user data.
         let server = unsafe { &*this };
@@ -2212,7 +2185,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
         mut req: uws::AnyRequest,
         resp: uws::AnyResponse,
         method: Option<http::Method>,
-        upgrade_ctx: Option<&mut WebSocketUpgradeContext>,
+        upgrade_ctx: Option<&WebSocketUpgradeContext>,
     ) -> Option<(RefPtr<Request>, Dispatch<SSL, DEBUG, MUX>)> {
         debug_assert!(match resp {
             uws::AnyResponse::SSL(_) => SSL && !MUX,
@@ -2220,7 +2193,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
             uws::AnyResponse::H2(_) | uws::AnyResponse::H3(_) => MUX,
         });
         jsc::mark_binding!();
-        // SAFETY: `this` is the live heap server registered as the callback's user data. `create` stores the raw pointer, not this borrow.
+        // SAFETY: `this` is the live heap server registered as the callback's user data.
         let server = unsafe { &*this };
 
         let method = method.or_else(|| http::Method::which(req.method()));
@@ -2251,27 +2224,20 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
             );
         }
 
-        // SAFETY: the pool is the VM's and outlives the server. `create` initializes the claimed
-        // slot, and a panic inside it releases the slot without dropping its contents.
-        let ctx_ptr: *mut ServerRequestContext<SSL, DEBUG, MUX> = unsafe {
-            let slot = (*server.request_pool_for::<MUX>()).claim();
-            ServerRequestContext::<SSL, DEBUG, MUX>::create(
-                &mut *slot
-                    .addr()
-                    .as_ptr()
-                    .cast::<core::mem::MaybeUninit<ServerRequestContext<SSL, DEBUG, MUX>>>(),
-                server,
-                req.as_ptr(),
-                resp,
-                method,
-            );
-            slot.assume_init().as_ptr()
-        };
-        // SAFETY: initialized by `create`.
-        let ctx = Dispatch::new(unsafe { &*ctx_ptr });
+        // SAFETY: the pool is the VM's and outlives the server.
+        let slot = unsafe { &*server.request_pool_for::<MUX>() }.claim();
+        let ctx_ptr = ServerRequestContext::<SSL, DEBUG, MUX>::create(
+            slot,
+            server,
+            req.as_ptr(),
+            resp,
+            method.unwrap_or(http::Method::GET),
+        );
+        // SAFETY: `create` just made it, and it holds its base ref.
+        let ctx = Dispatch::new(unsafe { ctx_ptr.as_ref() });
         if let Some(upgrade_ctx) = upgrade_ctx {
             ctx.upgrade_context
-                .set(UpgradeState::Pending(NonNull::from(upgrade_ctx)));
+                .set(UpgradeState::Pending(bun_ptr::BackRef::new(upgrade_ctx)));
         }
 
         server
@@ -2295,7 +2261,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
 
         let request = RefPtr::new(Request::init(
             ctx.method,
-            AnyRequestContext::init(ctx_ptr),
+            AnyRequestContext::init(ctx_ptr.as_ptr()),
             SSL,
             Some(signal),
             body_hive,
@@ -2325,8 +2291,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
                 // SAFETY: `body_value` is the hive payload initialized above.
                 unsafe {
                     *body_value = BodyValue::Locked(crate::webcore::body::PendingValue {
-                        task: Some(NonNull::new(ctx_ptr).unwrap().cast::<c_void>()),
-                        global: std::ptr::from_ref(global),
+                        task: Some(ctx_ptr.cast::<c_void>()),
                         on_start_buffering: Some(
                             ServerRequestContext::<SSL, DEBUG, MUX>::on_start_buffering_callback,
                         ),
@@ -2337,16 +2302,16 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
                             ServerRequestContext::<SSL, DEBUG, MUX>::on_request_body_readable_stream_available,
                         ),
                         producer: crate::webcore::streams::SourceHandle::ServerRequestBody(
-                            AnyRequestContext::init(ctx_ptr),
+                            AnyRequestContext::init(ctx_ptr.as_ptr()),
                         ),
-                        ..Default::default()
+                        ..crate::webcore::body::PendingValue::new(global)
                     });
                 }
                 ctx.flags.set_is_waiting_for_request_body(true);
                 // uSockets does not buffer, so the handler is registered before JavaScript runs.
                 resp.on_data(
                     ServerRequestContext::<SSL, DEBUG, MUX>::on_buffered_body_chunk,
-                    ctx_ptr,
+                    ctx_ptr.as_ptr(),
                 );
             }
         }

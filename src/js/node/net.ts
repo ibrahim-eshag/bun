@@ -2679,7 +2679,8 @@ Socket.prototype._write = function _write(chunk, encoding, callback) {
     // https://github.com/nodejs/node/blob/v26.5.0/lib/internal/stream_base_commons.js#L158-L159
     // Node still holds the descriptor of a peer that hung up, so its write fails with EPIPE.
     const err = new ErrnoException(this[kHungUp] && status === uv().UV_EBADF ? uv().UV_EPIPE : status, "write");
-    if (endsWithoutError(this)) process.nextTick(callback, err);
+    // The connection has not failed where memory ran out.
+    if (status !== uv().UV_ENOMEM && endsWithoutError(this)) process.nextTick(callback, err);
     else callback(err);
   } else if (this.encrypted && !this[kSharesWrites]) {
     // A TLS write is never done in the same call in Node, so writableLength counts it until the next tick (test-tls-buffersize.js).
@@ -2935,7 +2936,7 @@ function internalConnect(self, options, address, port?, addressType?, localAddre
   $debug("connect: attempting to connect to %s:%d (addressType: %d)", address, port, addressType);
   self.emit("connectionAttempt", address, port, addressType);
   // A listener may destroy() the socket. Connecting now would open a handle with no owner.
-  if (!self.connecting) return;
+  if (self.destroyed) return;
 
   if (addressType === 6 || addressType === 4) {
     if (self.blockList?.check(address, `ipv${addressType}`)) {
@@ -3025,7 +3026,7 @@ function internalConnectMultiple(context, canceled?) {
 
   $debug("connect/multiple: attempting to connect to %s:%d (addressType: %d)", address, port, addressType);
   self.emit("connectionAttempt", address, port, addressType);
-  if (!self.connecting) return;
+  if (self.destroyed) return;
 
   // const req = new TCPConnectWrap();
   const req: ConnectReq = {};

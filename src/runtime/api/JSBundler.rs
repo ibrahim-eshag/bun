@@ -15,7 +15,6 @@ use bun_collections::{StringMap, StringSet};
 use bun_core::MutableString;
 use bun_core::Output;
 use bun_core::String as BunString;
-use bun_jsc::ConcurrentTask::ConcurrentTask;
 use bun_jsc::bindgen::{JsHeap, JsLocal, JsScope, JsWrapper};
 use bun_jsc::bun_string_jsc;
 use bun_jsc::{self as jsc, JSGlobalObject, JSValue, JsError, JsResult, StringJsc as _};
@@ -61,19 +60,13 @@ pub(crate) mod js_bundler {
     /// Expected format: `Record<string, string | Blob | File | TypedArray | ArrayBuffer>`.
     /// The bytes are copied: the bundler runs on a separate thread and must not
     /// borrow JS heap memory.
-    fn file_map_from_js(global_this: &JSGlobalObject, files_value: JSValue) -> JsResult<FileMap> {
+    fn file_map_from_js(global_this: &JSGlobalObject, files: &jsc::JSObject) -> JsResult<FileMap> {
         let mut this = FileMap::default();
         // errdefer this.deinit() — `FileMap` (Box<[u8]> values) drops on `?`.
 
-        let Some(files_obj) = files_value.get_object() else {
-            return Err(
-                global_this.throw_invalid_arguments(format_args!("Expected files to be an object"))
-            );
-        };
-
         let files_iter = jsc::JSPropertyIterator::init(
             global_this,
-            files_obj,
+            files,
             jsc::JSPropertyIteratorOptions {
                 skip_empty_name: true,
                 include_value: true,
@@ -1242,7 +1235,7 @@ pub(crate) mod js_bundler {
 
             // Parse the files option for in-memory files
             if let Some(files_obj) = config.get_own_object(global_this, "files")? {
-                this.files = file_map_from_js(global_this, JSValue::from_cell(files_obj))?;
+                this.files = file_map_from_js(global_this, files_obj)?;
             }
 
             if let Some(flag) =
@@ -1971,7 +1964,7 @@ pub(crate) mod js_bundler {
         let Some(build) = PendingBuild::unpark(call.to_js().as_number() as u64) else {
             return Ok(());
         };
-        let promise: *mut jsc::JSPromise = build.promise.get();
+        let promise = build.promise.value();
         build.run(global, setup_result.to_js()).or_else(|err| {
             let err = match err {
                 jsc::JsError::Thrown if !global.has_pending_termination_exception() => {
@@ -1979,7 +1972,7 @@ pub(crate) mod js_bundler {
                 }
                 err => Err(err),
             };
-            jsc::JSPromise::opaque_mut(promise).reject_with_async_stack(global, err)
+            (promise.as_promise().unwrap()).reject_with_async_stack(global, err)
         })
     }
 
@@ -2121,15 +2114,12 @@ pub(crate) mod js_bundler {
             unsafe {
                 match ctx.any_loop() {
                     bun_event_loop::AnyEventLoop::Js { .. } => {
-                        let ct = ConcurrentTask::create_from(
-                            std::ptr::from_mut::<Load>(self).cast::<LoadDeferred>(),
-                        );
                         let poster = ctx
                             .js_poster
                             .as_ref()
                             .expect("JS-owned bundle has a poster");
                         // Refused: the VM was torn down mid-bundle, the notify never runs.
-                        let _ = poster.post(ct);
+                        poster.post_task::<LoadDeferred>(LoadDeferred::new(self));
                     }
                     bun_event_loop::AnyEventLoop::Mini(mini) => {
                         mini.enqueue_task_concurrent_with_extra_ctx::<Load, BundleV2<'static>>(
@@ -2146,12 +2136,11 @@ pub(crate) mod js_bundler {
     }
 
     #[inline(never)]
-    fn on_notify_defer_mini_wrap(load: *mut Load, ctx: *mut BundleV2<'static>) {
+    fn on_notify_defer_mini_wrap(_: *mut Load, ctx: *mut BundleV2<'static>) {
         bun_removable_features::removable_definition!(Bundler, on_notify_defer_mini_wrap);
-        // SAFETY: callback contract — `load` was passed as the `Context` arg to
-        // `enqueue_task_concurrent_with_extra_ctx`; `ctx` is the bundle-thread
+        // SAFETY: callback contract — `ctx` is the bundle-thread
         // `BundleV2` backref the mini loop's tick supplies as `extra`.
-        BundleV2::on_notify_defer(unsafe { &mut *load }, unsafe { &mut *ctx });
+        unsafe { &mut *ctx }.on_notify_defer();
     }
 
     #[unsafe(no_mangle)]
@@ -2218,7 +2207,7 @@ pub(crate) mod js_bundler {
     // is what matters at the ABI.
     bun_core::assert_ffi_discr!(BunPluginTarget, u8; Bun = 0, Node = 1, Browser = 2);
 
-    // `Plugin` is an `opaque_ffi!` handle (`repr(C)` + `UnsafeCell` marker), so
+    // `Plugin` is an `opaque_handle!` type (`repr(C)` + `UnsafeCell` marker), so
     // `&mut Plugin`/`&Plugin` are ABI-identical to non-null pointers and the
     // validity proof lives in the type. `runSetupFunction` and `globalObject`
     // take `&Plugin` so `add_plugin` can hold a shared reborrow alongside the
@@ -2230,7 +2219,7 @@ pub(crate) mod js_bundler {
         ) -> *mut Plugin;
         safe fn JSBundlerPlugin__tombstone(plugin: &Plugin);
         safe fn JSBundlerPlugin__runOnEndCallbacks(
-            plugin: &mut Plugin,
+            plugin: &Plugin,
             build_promise: JSValue,
             build_result: JSValue,
             rejection: JSValue,
@@ -2275,7 +2264,8 @@ pub(crate) mod js_bundler {
         type Target = Plugin;
 
         fn deref(&self) -> &Plugin {
-            Plugin::opaque_ref(self.0.as_ptr())
+            // SAFETY: protected until `drop`; after the VM's last sweep only `drop` runs.
+            unsafe { self.0.as_ref() }
         }
     }
 
@@ -2296,7 +2286,7 @@ pub(crate) mod js_bundler {
     /// added as an extension trait rather than an inherent `impl`.
     pub(crate) trait PluginJscExt {
         fn run_on_end_callbacks(
-            &mut self,
+            &self,
             global_this: &JSGlobalObject,
             build_promise: &jsc::JSPromise,
             build_result: JSValue,
@@ -2327,7 +2317,7 @@ pub(crate) mod js_bundler {
 
     impl PluginJscExt for Plugin {
         fn run_on_end_callbacks(
-            &mut self,
+            &self,
             global_this: &JSGlobalObject,
             build_promise: &jsc::JSPromise,
             build_result: JSValue,

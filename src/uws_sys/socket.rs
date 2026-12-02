@@ -6,7 +6,7 @@
 //! `NewSocketHandler` in `bun_uws` again — the earlier "thin placeholder"
 //! that grew full bodies there has been deleted.
 //!
-//! Shape: `InternalSocket` is a `Copy` tagged raw pointer, passed by value, and all `NewSocketHandler` methods take `&self`.
+//! Shape: `InternalSocket` is a `Copy` tagged reference, passed by value, and all `NewSocketHandler` methods take `&self`.
 
 use core::cell::Cell;
 use core::ffi::{c_int, c_uint, c_void};
@@ -14,12 +14,9 @@ use core::mem::size_of;
 use core::net::SocketAddr;
 use core::ptr::NonNull;
 
-use bun_core::{Fd, ZBox, ZStr};
+use bun_core::Fd;
 
-use crate::{
-    CloseCode, ConnectResult, ConnectingSocket, LIBUS_SOCKET_DESCRIPTOR, QueuedInput, SocketGroup,
-    SocketKind, SslCtx, us_bun_verify_error_t, us_socket_t,
-};
+use crate::{CloseCode, ConnectingSocket, QueuedInput, us_bun_verify_error_t, us_socket_t};
 
 bun_core::declare_scope!(uws, visible);
 
@@ -42,35 +39,43 @@ impl CloseCode {
 // InternalSocket
 // ──────────────────────────────────────────────────────────────────────────
 
-/// State of a single connection. `Copy` — passed by value
-/// through the entire HTTP-client / Bun.Socket state machines, so the handle
-/// is a trivially-copyable tagged pointer, re-borrowed per call via the deref helpers below.
-#[derive(Copy, Clone)]
-pub enum InternalSocket {
-    Connected(*mut us_socket_t),
+/// State of a single connection. An owner stores it in a [`crate::SocketCell`].
+#[derive(Copy, Clone, Default)]
+pub enum InternalSocket<'a> {
+    Connected(&'a us_socket_t),
     /// A node:http server connection while uWS still owes HTTP on it. Its group, kind and ext are uWS's.
-    UwsHttp(*mut us_socket_t),
-    Connecting(*mut ConnectingSocket),
+    UwsHttp(&'a us_socket_t),
+    Connecting(&'a ConnectingSocket),
+    #[default]
     Detached,
-    Transport(*const TransportHandle),
+    Transport(&'a TransportHandle),
 }
 
-const _: () = assert!(size_of::<InternalSocket>() == 2 * size_of::<usize>());
+const _: () = assert!(size_of::<InternalSocket<'_>>() == 2 * size_of::<usize>());
 
 /// A field of every [`Transport`]: the wide pointer to the transport it sits in. A socket handle points here, which keeps it at two words.
 #[derive(Default)]
 pub struct TransportHandle(Cell<Option<NonNull<dyn Transport>>>);
 
 impl TransportHandle {
-    /// `transport` is the heap allocation that holds `self`.
-    pub fn set(&self, transport: *mut dyn Transport) {
+    /// SAFETY: `transport` is the heap allocation that holds `self`.
+    pub unsafe fn set(&self, transport: *mut dyn Transport) {
         self.0.set(NonNull::new(transport));
+    }
+
+    #[inline(always)]
+    fn get(&self) -> &dyn Transport {
+        // SAFETY: the contract of `set`.
+        unsafe { self.0.get().unwrap().as_ref() }
     }
 }
 
 /// What a socket handle drives when it isn't a `us_socket_t`: TLS over a JS stream, a Windows named pipe, a pipe descriptor. `bun_runtime::socket` has the implementors.
 pub trait Transport {
     fn is_closed(&self) -> bool;
+    fn is_established(&self) -> bool {
+        !self.is_closed()
+    }
     fn is_shutdown(&self) -> bool;
     /// Returns the bytes taken and the errno of a write that failed for good. Fewer bytes with no errno owe the owner one `on_writable`.
     fn write(&self, data: &[u8]) -> (i32, i32);
@@ -103,7 +108,7 @@ pub trait Transport {
 }
 
 // Variant + pointer-identity equality.
-impl PartialEq for InternalSocket {
+impl PartialEq for InternalSocket<'_> {
     fn eq(&self, other: &Self) -> bool {
         match (*self, *other) {
             (InternalSocket::Connected(a), InternalSocket::Connected(b)) => core::ptr::eq(a, b),
@@ -116,10 +121,10 @@ impl PartialEq for InternalSocket {
     }
 }
 
-impl InternalSocket {
+impl<'a> InternalSocket<'a> {
     /// `Some` only for `.connected`.
     #[inline]
-    pub fn get(&self) -> Option<*mut us_socket_t> {
+    pub fn get(&self) -> Option<&'a us_socket_t> {
         match *self {
             InternalSocket::Connected(s) => Some(s),
             _ => None,
@@ -131,61 +136,31 @@ impl InternalSocket {
     }
 }
 
-// ── Safe deref helpers for `InternalSocket` payloads ────────────────────────
-// Both uSockets payload types are `#[repr(C)] UnsafeCell<[u8; 0]>` opaque ZSTs
-// (`opaque_ffi!` / `opaque_extern!`): zero-sized, align-1, no `noalias` /
-// `readonly`. Materializing `&mut T` from `*mut T` therefore has exactly one
-// validity requirement — non-null — which uSockets guarantees for every
-// pointer it stores in `Connected` / `Connecting`.
-// Centralizing the deref keeps the proof local instead of repeating
-// `unsafe { &mut *s }` at ~50 match arms.
-
-/// Reborrow the `InternalSocket::Connected` payload.
-#[inline(always)]
-fn sock<'a>(p: *mut us_socket_t) -> &'a mut us_socket_t {
-    bun_opaque::opaque_deref_mut(p)
-}
-/// Reborrow the `InternalSocket::Connecting` payload.
-#[inline(always)]
-fn conn<'a>(p: *mut ConnectingSocket) -> &'a mut ConnectingSocket {
-    bun_opaque::opaque_deref_mut(p)
-}
-/// Reborrow the `InternalSocket::Transport` payload.
-#[inline(always)]
-fn transport<'a>(p: *const TransportHandle) -> &'a dyn Transport {
-    // SAFETY: a transport sets its handle before it gives it out, and detaches its owner before it frees itself.
-    unsafe { (*p).0.get().unwrap_unchecked().as_ref() }
-}
-
 /// `InternalSocket::UwsHttp`: a write queues behind the HTTP response in uWS's buffer, and the FIN and the close wait for that buffer.
 mod uws_http {
     use super::us_socket_t;
     unsafe extern "C" {
         fn Bun__NodeHTTPServerSocket__write(
-            s: *mut us_socket_t,
+            s: &us_socket_t,
             ssl: bool,
             data: *const u8,
             len: usize,
         );
-        pub(super) safe fn Bun__NodeHTTPServerSocket__shutdown(s: &mut us_socket_t, ssl: bool);
-        pub(super) safe fn Bun__NodeHTTPServerSocket__close(
-            s: &mut us_socket_t,
-            ssl: bool,
-            code: i32,
-        );
+        pub(super) safe fn Bun__NodeHTTPServerSocket__shutdown(s: &us_socket_t, ssl: bool);
+        pub(super) safe fn Bun__NodeHTTPServerSocket__close(s: &us_socket_t, ssl: bool, code: i32);
         pub(super) safe fn Bun__NodeHTTPServerSocket__setReadsPaused(
-            s: &mut us_socket_t,
+            s: &us_socket_t,
             ssl: bool,
             paused: bool,
         );
         pub(super) safe fn Bun__NodeHTTPServerSocket__hasUnsentBytes(
-            s: &mut us_socket_t,
+            s: &us_socket_t,
             ssl: bool,
         ) -> bool;
     }
-    pub(super) fn write(s: *mut us_socket_t, ssl: bool, data: &[u8]) -> i32 {
+    pub(super) fn write(s: &us_socket_t, ssl: bool, data: &[u8]) -> i32 {
         let taken = data.len().min(i32::MAX as usize);
-        // SAFETY: `s` is the live socket of an `InternalSocket::UwsHttp`, and `data` is valid for `taken` bytes.
+        // SAFETY: `s` is the socket of an `InternalSocket::UwsHttp`, and `data` is valid for `taken` bytes.
         unsafe { Bun__NodeHTTPServerSocket__write(s, ssl, data.as_ptr(), taken) };
         taken as i32
     }
@@ -201,10 +176,10 @@ macro_rules! on_socket {
         transport $t:ident => $tra:expr $(,)?
     ) => {
         match $sock {
-            InternalSocket::Connected(__s) | InternalSocket::UwsHttp(__s) => { let $s = sock(__s); $conn }
-            InternalSocket::Connecting(__c) => { let $c = conn(__c); $cing }
+            InternalSocket::Connected($s) | InternalSocket::UwsHttp($s) => $conn,
+            InternalSocket::Connecting($c) => $cing,
             InternalSocket::Detached => $det,
-            InternalSocket::Transport(__t) => { let $t = transport(__t); $tra }
+            InternalSocket::Transport(__t) => { let $t = __t.get(); $tra }
         }
     };
     // Short form: connecting/detached collapse to one default.
@@ -230,50 +205,17 @@ macro_rules! on_socket {
 /// The const generic only
 /// selects `*SSL` vs fd for `get_native_handle`; it is NOT forwarded to C —
 /// TLS is per-socket there.
-#[derive(Copy, Clone)]
-pub struct NewSocketHandler<const IS_SSL: bool> {
-    pub socket: InternalSocket,
+#[derive(Copy, Clone, Default)]
+pub struct NewSocketHandler<'a, const IS_SSL: bool> {
+    pub socket: InternalSocket<'a>,
 }
 
-pub type SocketTCP = NewSocketHandler<false>;
-pub type SocketTLS = NewSocketHandler<true>;
+pub type SocketTCP<'a> = NewSocketHandler<'a, false>;
+pub type SocketTLS<'a> = NewSocketHandler<'a, true>;
 /// Alias used by `http`, `ipc`, `websocket_client` — same type, less ceremony.
-pub type SocketHandler<const SSL: bool> = NewSocketHandler<SSL>;
+pub type SocketHandler<'a, const SSL: bool> = NewSocketHandler<'a, SSL>;
 
-impl<const IS_SSL: bool> NewSocketHandler<IS_SSL> {
-    pub const DETACHED: Self = Self {
-        socket: InternalSocket::Detached,
-    };
-
-    /// Constructor form of [`Self::DETACHED`].
-    #[inline]
-    pub const fn detached() -> Self {
-        Self::DETACHED
-    }
-
-    // ── const-generic discriminant casts ────────────────────────────────────
-    // Layout is identical (single `InternalSocket` field — the bool only gates
-    // `get_native_handle`); these are safe field moves with a matching debug
-    // assert that the caller passed the right arm.
-    #[inline]
-    pub const fn assume_ssl(self) -> NewSocketHandler<true> {
-        debug_assert!(IS_SSL);
-        NewSocketHandler {
-            socket: self.socket,
-        }
-    }
-    #[inline]
-    pub const fn assume_tcp(self) -> NewSocketHandler<false> {
-        debug_assert!(!IS_SSL);
-        NewSocketHandler {
-            socket: self.socket,
-        }
-    }
-
-    #[inline]
-    pub fn detach(&mut self) {
-        self.socket = InternalSocket::Detached;
-    }
+impl<'a, const IS_SSL: bool> NewSocketHandler<'a, IS_SSL> {
     #[inline]
     pub fn is_detached(&self) -> bool {
         self.socket.is_detached()
@@ -284,7 +226,7 @@ impl<const IS_SSL: bool> NewSocketHandler<IS_SSL> {
         matches!(self.socket, InternalSocket::Transport(_))
     }
     pub fn write_runs_js(&self) -> bool {
-        matches!(self.socket, InternalSocket::Transport(t) if transport(t).write_runs_js())
+        matches!(self.socket, InternalSocket::Transport(t) if t.get().write_runs_js())
     }
 
     // ── state queries ───────────────────────────────────────────────────────
@@ -322,7 +264,7 @@ impl<const IS_SSL: bool> NewSocketHandler<IS_SSL> {
     pub fn is_established(&self) -> bool {
         on_socket!(self.socket;
             connected s => s.is_established(),
-            transport t => !t.is_closed(),
+            transport t => t.is_established(),
             else => false,
         )
     }
@@ -335,7 +277,7 @@ impl<const IS_SSL: bool> NewSocketHandler<IS_SSL> {
     /// Returns true if bytes that `write` already counted as written still wait in user space for the kernel: TLS records, or all that uWS buffers for a node:http connection.
     pub fn ssl_spill_pending(&self) -> bool {
         if let InternalSocket::UwsHttp(s) = self.socket {
-            return uws_http::Bun__NodeHTTPServerSocket__hasUnsentBytes(sock(s), IS_SSL);
+            return uws_http::Bun__NodeHTTPServerSocket__hasUnsentBytes(s, IS_SSL);
         }
         self.ssl_spill_len() > 0
     }
@@ -378,10 +320,8 @@ impl<const IS_SSL: bool> NewSocketHandler<IS_SSL> {
     }
 
     pub fn get_verify_error(&self) -> us_bun_verify_error_t {
-        match self.ssl_mut() {
-            Some(ssl) if !self.is_closed() => crate::ssl::us_ssl_socket_verify_error_from_ssl(ssl),
-            _ => us_bun_verify_error_t::default(),
-        }
+        self.with_open_ssl(crate::ssl::us_ssl_socket_verify_error_from_ssl)
+            .unwrap_or_default()
     }
 
     pub fn get_error(&self) -> i32 {
@@ -399,7 +339,7 @@ impl<const IS_SSL: bool> NewSocketHandler<IS_SSL> {
     /// [`Self::get_error`] (errno).
     pub fn dns_error(&self) -> i32 {
         match self.socket {
-            InternalSocket::Connecting(c) => conn(c).get_dns_error(),
+            InternalSocket::Connecting(c) => c.get_dns_error(),
             _ => 0,
         }
     }
@@ -408,7 +348,7 @@ impl<const IS_SSL: bool> NewSocketHandler<IS_SSL> {
 
     pub fn close(&self, code: CloseCode) {
         if let InternalSocket::UwsHttp(s) = self.socket {
-            return uws_http::Bun__NodeHTTPServerSocket__close(sock(s), IS_SSL, code as i32);
+            return uws_http::Bun__NodeHTTPServerSocket__close(s, IS_SSL, code as i32);
         }
         on_socket!(self.socket;
             connected s => s.close(code),
@@ -421,14 +361,14 @@ impl<const IS_SSL: bool> NewSocketHandler<IS_SSL> {
     #[cfg(not(windows))]
     pub fn read_now(&self) {
         if let InternalSocket::Connected(s) = self.socket {
-            sock(s).read_now();
+            s.read_now();
         }
     }
 
     /// Closes with a FIN before it returns; TLS sends close_notify but does not wait for the peer's, which `CloseCode::Normal` does.
     pub fn close_now(&self) {
         match self.socket {
-            InternalSocket::Connected(s) => sock(s).close_now(),
+            InternalSocket::Connected(s) => s.close_now(),
             _ => self.close(CloseCode::FastShutdown),
         }
     }
@@ -436,7 +376,7 @@ impl<const IS_SSL: bool> NewSocketHandler<IS_SSL> {
     /// `CloseCode::Normal` that waits for the peer's FIN over plain TCP too: see `us_socket_close_lingering`.
     pub fn close_lingering(&self) {
         match self.socket {
-            InternalSocket::Connected(s) => sock(s).close_lingering(),
+            InternalSocket::Connected(s) => s.close_lingering(),
             _ => self.close(CloseCode::Normal),
         }
     }
@@ -454,7 +394,7 @@ impl<const IS_SSL: bool> NewSocketHandler<IS_SSL> {
 
     pub fn shutdown(&self) {
         if let InternalSocket::UwsHttp(s) = self.socket {
-            return uws_http::Bun__NodeHTTPServerSocket__shutdown(sock(s), IS_SSL);
+            return uws_http::Bun__NodeHTTPServerSocket__shutdown(s, IS_SSL);
         }
         on_socket!(self.socket;
             connected s => s.shutdown(),
@@ -487,7 +427,7 @@ impl<const IS_SSL: bool> NewSocketHandler<IS_SSL> {
     }
 
     /// Write `data` and pass `file_descriptor` over the socket via SCM_RIGHTS.
-    /// POSIX-only — Windows IPC fd passing goes through libuv pipes instead.
+    /// POSIX-only — Windows IPC fd passing goes through pipes instead.
     ///
     /// LAYERING: takes the raw POSIX fd (`c_int`) rather than `bun_sys::Fd` —
     /// `bun_uws_sys` sits below `bun_sys`; callers extract `.native()` at the
@@ -495,9 +435,7 @@ impl<const IS_SSL: bool> NewSocketHandler<IS_SSL> {
     #[cfg(not(windows))]
     pub fn write_fd(&self, data: &[u8], file_descriptor: c_int) -> i32 {
         match self.socket {
-            InternalSocket::Connected(s) => {
-                sock(s).write_fd(data, Fd::from_native(file_descriptor))
-            }
+            InternalSocket::Connected(s) => s.write_fd(data, Fd::from_native(file_descriptor)),
             // Falls back to a plain write (the fd is silently dropped).
             InternalSocket::Transport(_) | InternalSocket::UwsHttp(_) => self.write(data),
             InternalSocket::Connecting(_) | InternalSocket::Detached => 0,
@@ -564,7 +502,7 @@ impl<const IS_SSL: bool> NewSocketHandler<IS_SSL> {
     /// would only make the next real `pause()` a no-op.
     pub fn pause_stream(&self) -> bool {
         if let InternalSocket::UwsHttp(s) = self.socket {
-            uws_http::Bun__NodeHTTPServerSocket__setReadsPaused(sock(s), IS_SSL, true);
+            uws_http::Bun__NodeHTTPServerSocket__setReadsPaused(s, IS_SSL, true);
             return true;
         }
         on_socket!(self.socket;
@@ -577,7 +515,7 @@ impl<const IS_SSL: bool> NewSocketHandler<IS_SSL> {
 
     pub fn resume_stream(&self) -> bool {
         if let InternalSocket::UwsHttp(s) = self.socket {
-            uws_http::Bun__NodeHTTPServerSocket__setReadsPaused(sock(s), IS_SSL, false);
+            uws_http::Bun__NodeHTTPServerSocket__setReadsPaused(s, IS_SSL, false);
             return true;
         }
         on_socket!(self.socket;
@@ -591,7 +529,7 @@ impl<const IS_SSL: bool> NewSocketHandler<IS_SSL> {
     pub fn set_no_delay(&self, enabled: bool) -> bool {
         match self.socket {
             InternalSocket::Connected(s) | InternalSocket::UwsHttp(s) => {
-                sock(s).set_nodelay(enabled);
+                s.set_nodelay(enabled);
                 true
             }
             _ => false,
@@ -601,7 +539,7 @@ impl<const IS_SSL: bool> NewSocketHandler<IS_SSL> {
     pub fn set_keep_alive(&self, enabled: bool, delay: u32) -> bool {
         match self.socket {
             InternalSocket::Connected(s) | InternalSocket::UwsHttp(s) => {
-                sock(s).set_keepalive(enabled, delay) == 0
+                s.set_keepalive(enabled, delay) == 0
             }
             _ => false,
         }
@@ -612,7 +550,7 @@ impl<const IS_SSL: bool> NewSocketHandler<IS_SSL> {
     /// the way Node's no-handle fallback does.
     pub fn set_tos(&self, tos: i32) -> i32 {
         match self.socket {
-            InternalSocket::Connected(s) | InternalSocket::UwsHttp(s) => sock(s).set_tos(tos),
+            InternalSocket::Connected(s) | InternalSocket::UwsHttp(s) => s.set_tos(tos),
             _ => -9,
         }
     }
@@ -620,7 +558,7 @@ impl<const IS_SSL: bool> NewSocketHandler<IS_SSL> {
     /// Get the IP type-of-service (>= 0) or a negative errno.
     pub fn get_tos(&self) -> i32 {
         match self.socket {
-            InternalSocket::Connected(s) | InternalSocket::UwsHttp(s) => sock(s).get_tos(),
+            InternalSocket::Connected(s) | InternalSocket::UwsHttp(s) => s.get_tos(),
             _ => -9,
         }
     }
@@ -628,12 +566,11 @@ impl<const IS_SSL: bool> NewSocketHandler<IS_SSL> {
     /// Resume a handshake suspended by an asynchronous SNICallback.
     pub fn sni_resolve(&self, ctx: Option<bun_boringssl_sys::OwnedSslCtx>, error: bool) {
         if let InternalSocket::Connected(s) | InternalSocket::UwsHttp(s) = self.socket {
-            return sock(s).sni_resolve(ctx, error);
+            return s.sni_resolve(ctx, error);
         }
-        let Some(ssl) = self.ssl_mut() else { return };
-        let ctx = ctx.map_or(core::ptr::null_mut(), |ctx| ctx.into_raw());
-        // SAFETY: `ssl` is live, and the callee takes the reference `ctx` carries.
-        if unsafe { crate::ssl::us_ssl_sni_resolve(ssl, ctx, c_int::from(error)) } != 0 {
+        let waited =
+            self.with_open_ssl(|ssl| crate::ssl::us_ssl_sni_resolve(ssl, ctx, c_int::from(error)));
+        if waited.is_some_and(|waited| waited != 0) {
             // Drives the handshake again.
             self.flush();
         }
@@ -644,29 +581,27 @@ impl<const IS_SSL: bool> NewSocketHandler<IS_SSL> {
     /// Refuse a bad server chain during the handshake, before the client
     /// certificate goes out. Client-only; call it before the handshake is driven.
     pub fn set_inline_reject(&self) {
-        if let Some(ssl) = self.ssl_mut() {
-            crate::ssl::us_ssl_set_inline_reject(ssl);
-        }
+        self.with_open_ssl(crate::ssl::us_ssl_set_inline_reject);
     }
 
     /// Drop the handshake flight that usockets holds across the handshake callback.
     pub fn release_held_flight(&self) {
         if let InternalSocket::Connected(s) = self.socket {
-            sock(s).release_held_flight();
+            s.release_held_flight();
         }
     }
 
     /// See `us_socket_set_owner_holds_tail`.
     pub fn set_owner_holds_tail(&self) {
         if let InternalSocket::Connected(s) = self.socket {
-            sock(s).set_owner_holds_tail();
+            s.set_owner_holds_tail();
         }
     }
 
     /// A shutdown before the first handshake step sends its FIN after that step.
     pub fn set_first_flight_before_fin(&self) {
         if let InternalSocket::Connected(s) = self.socket {
-            sock(s).set_first_flight_before_fin();
+            s.set_first_flight_before_fin();
         }
     }
 
@@ -681,13 +616,18 @@ impl<const IS_SSL: bool> NewSocketHandler<IS_SSL> {
         self.get_native_handle().map(|h| h.cast())
     }
 
-    /// The socket's `SSL` handle as a borrow (`SSL` is a zero-sized opaque,
-    /// so this is the safe spelling of [`ssl`](Self::ssl)).
+    /// SAFETY: the socket is detached, connecting, or open with TLS attached. The borrow is last used before it closes or anything else touches its `SSL`.
     #[inline]
-    pub fn ssl_mut(&self) -> Option<&mut bun_boringssl_sys::SSL> {
-        self.ssl()
-            .filter(|p| !p.is_null())
-            .map(bun_opaque::opaque_deref_mut)
+    pub unsafe fn ssl_mut<'b>(&self) -> Option<&'b mut bun_boringssl_sys::SSL> {
+        // SAFETY: fn contract; every transport reports a null handle as `None`.
+        self.ssl().map(|ssl| unsafe { &mut *ssl })
+    }
+
+    /// For an `f` that neither closes the socket nor runs script.
+    fn with_open_ssl<R>(&self, f: impl FnOnce(&bun_boringssl_sys::SSL) -> R) -> Option<R> {
+        let ssl = self.ssl().filter(|_| !self.is_closed())?;
+        // SAFETY: an open TLS socket has its `SSL`.
+        Some(f(unsafe { &*ssl }))
     }
 
     /// `*SSL` when `IS_SSL`, raw fd-as-ptr otherwise. Type-erased to
@@ -696,45 +636,23 @@ impl<const IS_SSL: bool> NewSocketHandler<IS_SSL> {
     /// callers `cast()` immediately anyway.
     pub fn get_native_handle(&self) -> Option<*mut c_void> {
         match self.socket {
-            InternalSocket::Connected(s) | InternalSocket::UwsHttp(s) => {
-                sock(s).get_native_handle()
-            }
+            InternalSocket::Connected(s) | InternalSocket::UwsHttp(s) => s.get_native_handle(),
             InternalSocket::Connecting(s) => {
-                let h = conn(s).get_native_handle();
+                let h = s.get_native_handle();
                 if h.is_null() { None } else { Some(h) }
             }
-            InternalSocket::Transport(t) => transport(t).ssl().map(|p| p.cast()),
+            InternalSocket::Transport(t) => t.get().ssl().map(|p| p.cast()),
             InternalSocket::Detached => None,
         }
     }
 
     // ── ext / fd ────────────────────────────────────────────────────────────
 
-    /// Clear the `Option<NonNull<Owner>>` ext slot written by
-    /// [`connect_group`](Self::connect_group), returning whether it still held
-    /// the owner. Used when the owner tears the socket down itself and must
-    /// reclaim the ref the slot represented.
-    pub fn take_ext_owner<Owner>(&self) -> bool {
-        match self.socket {
-            InternalSocket::Connected(s) => {
-                sock(s).ext::<Option<NonNull<Owner>>>().take().is_some()
-            }
-            InternalSocket::Connecting(s) => {
-                conn(s).ext::<Option<NonNull<Owner>>>().take().is_some()
-            }
-            _ => false,
-        }
-    }
-
     /// Typed ext storage. `None` for non-uSockets transports.
     pub fn ext<T>(&self) -> Option<*mut T> {
         match self.socket {
-            // Raw `*mut T` only — do NOT route through `ext::<T>()` (which
-            // materializes `&mut T` and would assert validity invariants).
-            InternalSocket::Connected(s) => Some(sock(s).ext_ptr().cast::<T>()),
-            InternalSocket::Connecting(s) => {
-                Some(crate::connecting_socket::us_connecting_socket_ext(conn(s)).cast::<T>())
-            }
+            InternalSocket::Connected(s) => Some(s.ext_ptr()),
+            InternalSocket::Connecting(s) => Some(s.ext_ptr()),
             _ => None,
         }
     }
@@ -743,22 +661,22 @@ impl<const IS_SSL: bool> NewSocketHandler<IS_SSL> {
     #[inline]
     pub fn fd(&self) -> Fd {
         match self.socket {
-            InternalSocket::Connected(s) | InternalSocket::UwsHttp(s) => sock(s).get_fd(),
-            InternalSocket::Transport(t) => transport(t).fd(),
+            InternalSocket::Connected(s) | InternalSocket::UwsHttp(s) => s.get_fd(),
+            InternalSocket::Transport(t) => t.get().fd(),
             _ => Fd::INVALID,
         }
     }
 
     pub fn local_port(&self) -> Option<u16> {
         match self.socket {
-            InternalSocket::Connected(s) | InternalSocket::UwsHttp(s) => sock(s).local_port(),
+            InternalSocket::Connected(s) | InternalSocket::UwsHttp(s) => s.local_port(),
             _ => None,
         }
     }
 
     pub fn remote_port(&self) -> Option<u16> {
         match self.socket {
-            InternalSocket::Connected(s) | InternalSocket::UwsHttp(s) => sock(s).remote_port(),
+            InternalSocket::Connected(s) | InternalSocket::UwsHttp(s) => s.remote_port(),
             _ => None,
         }
     }
@@ -767,32 +685,28 @@ impl<const IS_SSL: bool> NewSocketHandler<IS_SSL> {
         match self.socket {
             // getsockname() can fail (EBADF/ENOTCONN/…) on a socket the OS
             // closed or reset underneath us; callers treat that as "no address".
-            InternalSocket::Connected(s) | InternalSocket::UwsHttp(s) => {
-                sock(s).local_address(buf).ok()
-            }
+            InternalSocket::Connected(s) | InternalSocket::UwsHttp(s) => s.local_address(buf).ok(),
             _ => None,
         }
     }
 
     pub fn remote_address<'b>(&self, buf: &'b mut [u8]) -> Option<&'b [u8]> {
         match self.socket {
-            InternalSocket::Connected(s) | InternalSocket::UwsHttp(s) => {
-                sock(s).remote_address(buf).ok()
-            }
+            InternalSocket::Connected(s) | InternalSocket::UwsHttp(s) => s.remote_address(buf).ok(),
             _ => None,
         }
     }
 
     pub fn local_endpoint(&self) -> Option<SocketAddr> {
         match self.socket {
-            InternalSocket::Connected(s) | InternalSocket::UwsHttp(s) => sock(s).local_endpoint(),
+            InternalSocket::Connected(s) | InternalSocket::UwsHttp(s) => s.local_endpoint(),
             _ => None,
         }
     }
 
     pub fn remote_endpoint(&self) -> Option<SocketAddr> {
         match self.socket {
-            InternalSocket::Connected(s) | InternalSocket::UwsHttp(s) => sock(s).remote_endpoint(),
+            InternalSocket::Connected(s) | InternalSocket::UwsHttp(s) => s.remote_endpoint(),
             _ => None,
         }
     }
@@ -800,205 +714,40 @@ impl<const IS_SSL: bool> NewSocketHandler<IS_SSL> {
     pub fn mark_needs_more_for_sendfile(&self) {
         const { assert!(!IS_SSL, "SSL sockets do not support sendfile yet") };
         if let InternalSocket::Connected(s) = self.socket {
-            sock(s).request_writable();
+            s.request_writable();
         }
     }
 
     // ── constructors ────────────────────────────────────────────────────────
 
     #[inline]
-    pub fn from(socket: *mut us_socket_t) -> Self {
+    pub fn from(socket: &'a us_socket_t) -> Self {
         Self {
             socket: InternalSocket::Connected(socket),
         }
     }
+    /// SAFETY: `socket` is a connection of a node:http server.
     #[inline]
-    pub fn from_uws_http(socket: *mut us_socket_t) -> Self {
+    pub unsafe fn from_uws_http(socket: &'a us_socket_t) -> Self {
         Self {
             socket: InternalSocket::UwsHttp(socket),
         }
     }
     #[inline]
-    pub fn from_connecting(connecting: *mut ConnectingSocket) -> Self {
+    pub fn from_connecting(connecting: &'a ConnectingSocket) -> Self {
         Self {
             socket: InternalSocket::Connecting(connecting),
         }
     }
     #[inline]
-    pub fn from_any(socket: InternalSocket) -> Self {
+    pub fn from_any(socket: InternalSocket<'a>) -> Self {
         Self { socket }
     }
     #[inline]
-    pub fn from_transport(transport: *const TransportHandle) -> Self {
+    pub fn from_transport(transport: &'a TransportHandle) -> Self {
         Self {
             socket: InternalSocket::Transport(transport),
         }
-    }
-
-    /// Wrap an already-open fd. Ext stores `*mut This`; the socket is linked
-    /// into `g` with kind `k`. Port of `NewSocketHandler.fromFd`.
-    pub fn from_fd<This>(
-        g: &SocketGroup,
-        k: SocketKind,
-        handle: Fd,
-        this: *mut This,
-        is_ipc: bool,
-    ) -> Option<Self> {
-        // The dispatch trampolines read the ext slot as `Option<NonNull<_>>`
-        // (8 bytes, null-niche optimized), so size and write must match that
-        // layout — NOT `Option<*mut This>` (16 bytes).
-        let ext_size = size_of::<Option<NonNull<This>>>() as c_int;
-        let raw = g.from_fd(
-            k,
-            None,
-            ext_size,
-            handle.native() as LIBUS_SOCKET_DESCRIPTOR,
-            0,
-            is_ipc,
-        );
-        if raw.is_null() {
-            return None;
-        }
-        // ext storage was sized for `?*This` above; `raw` is a freshly-created
-        // live socket. `ext::<T>()` is sound here because we immediately
-        // overwrite the slot, never reading the prior (zeroed) bit pattern.
-        *sock(raw).ext::<Option<NonNull<This>>>() = NonNull::new(this);
-        Some(Self {
-            socket: InternalSocket::Connected(raw),
-        })
-    }
-
-    /// Connect via a `SocketGroup` and stash `owner` in the socket ext.
-    /// Replaces the deleted `connectAnon`/`connectPtr`.
-    pub fn connect_group<Owner>(
-        g: &SocketGroup,
-        kind: SocketKind,
-        ssl_ctx: Option<*mut SslCtx>,
-        raw_host: &[u8],
-        port: c_int,
-        owner: *mut Owner,
-    ) -> Result<Self, ConnectError> {
-        // getaddrinfo doesn't understand bracketed IPv6 literals; URL parsing
-        // leaves them in (`[::1]`).
-        let host = bun_core::ip_address::strip_ipv6_brackets(raw_host);
-        // SocketGroup.connect needs a NUL-terminated host.
-        let mut stack = [0u8; 256];
-        let heap: ZBox;
-        let host_z: &ZStr = if host.len() < stack.len() {
-            stack[..host.len()].copy_from_slice(host);
-            ZStr::nul_terminate(&mut stack, host.len())
-        } else {
-            heap = ZBox::from_bytes(host);
-            &heap
-        };
-
-        // The dispatch trampolines read the ext slot as `Option<NonNull<_>>`
-        // (8 bytes, null-niche optimized), so size and write must match that
-        // layout — NOT `Option<*mut Owner>` (16 bytes, discriminant-first),
-        // which would hand the trampoline `1` instead of the owner pointer.
-        let ext_size = size_of::<Option<NonNull<Owner>>>() as c_int;
-        match g.connect(kind, ssl_ctx, host_z, port, None, 0, ext_size) {
-            ConnectResult::Failed => Err(ConnectError::FailedToOpenSocket),
-            ConnectResult::Socket(s) => {
-                *sock(s).ext::<Option<NonNull<Owner>>>() = NonNull::new(owner);
-                Ok(Self {
-                    socket: InternalSocket::Connected(s),
-                })
-            }
-            ConnectResult::Connecting(cs) => {
-                *conn(cs).ext::<Option<NonNull<Owner>>>() = NonNull::new(owner);
-                Ok(Self {
-                    socket: InternalSocket::Connecting(cs),
-                })
-            }
-        }
-    }
-
-    pub fn connect_unix_group<Owner>(
-        g: &SocketGroup,
-        kind: SocketKind,
-        ssl_ctx: Option<*mut SslCtx>,
-        path: &[u8],
-        owner: *mut Owner,
-    ) -> Result<Self, ConnectError> {
-        // See connect_group above for the ext-slot layout rationale.
-        let ext_size = size_of::<Option<NonNull<Owner>>>() as c_int;
-        let s = g.connect_unix(kind, ssl_ctx, path, 0, ext_size);
-        if s.is_null() {
-            return Err(ConnectError::FailedToOpenSocket);
-        }
-        *sock(s).ext::<Option<NonNull<Owner>>>() = NonNull::new(owner);
-        Ok(Self {
-            socket: InternalSocket::Connected(s),
-        })
-    }
-
-    /// Move an open socket into a new group/kind, stashing `owner` in the ext.
-    /// Replaces `Socket.adoptPtr`. Returns `false` and leaves the socket and
-    /// `owner` untouched if the socket is closed or shut down.
-    ///
-    /// `set_socket_field` — the closure writes the resulting
-    /// `Self` into the owner's socket field via the raw `*mut Owner` (passing
-    /// `&mut Owner` here would alias any live `&mut` the caller already holds).
-    pub fn adopt_group<Owner>(
-        tcp: *mut us_socket_t,
-        g: &SocketGroup,
-        kind: SocketKind,
-        owner: *mut Owner,
-        set_socket_field: impl FnOnce(*mut Owner, Self),
-    ) -> bool {
-        // SAFETY: `tcp` is a non-null FFI handle; ext sizes are word-sized.
-        let new_s = unsafe {
-            sock_c::us_socket_adopt(
-                tcp,
-                g,
-                kind as u8,
-                size_of::<*mut c_void>() as i32,
-                size_of::<*mut c_void>() as i32,
-            )
-        };
-        if new_s.is_null() {
-            return false;
-        }
-        *sock(new_s).ext::<*mut c_void>() = owner.cast::<c_void>();
-        // Forward the raw pointer — do NOT materialize `&mut *owner` here:
-        // callers (e.g. websocket_client) hold a live `&mut Owner` across this
-        // call, so creating a second one would be aliased UB. The closure
-        // performs the field write through the raw pointer itself.
-        set_socket_field(
-            owner,
-            Self {
-                socket: InternalSocket::Connected(new_s),
-            },
-        );
-        true
-    }
-}
-
-mod sock_c {
-    use super::{SocketGroup, us_socket_t};
-    unsafe extern "C" {
-        pub(super) fn us_socket_adopt(
-            s: *mut us_socket_t,
-            group: *const SocketGroup,
-            kind: u8,
-            old_ext_size: i32,
-            ext_size: i32,
-        ) -> *mut us_socket_t;
-    }
-}
-
-// ──────────────────────────────────────────────────────────────────────────
-// ConnectError
-// ──────────────────────────────────────────────────────────────────────────
-
-#[derive(strum::IntoStaticStr, Debug)]
-pub enum ConnectError {
-    FailedToOpenSocket,
-}
-impl From<ConnectError> for crate::Error {
-    fn from(_: ConnectError) -> Self {
-        crate::Error::FailedToOpenSocket
     }
 }
 
@@ -1008,9 +757,34 @@ impl From<ConnectError> for crate::Error {
 
 /// TODO: rename to ConnectedSocket
 #[derive(Copy, Clone)]
-pub enum AnySocket {
-    SocketTcp(SocketTCP),
-    SocketTls(SocketTLS),
+pub enum AnySocket<'a> {
+    SocketTcp(SocketTCP<'a>),
+    SocketTls(SocketTLS<'a>),
+}
+
+impl Default for AnySocket<'_> {
+    fn default() -> Self {
+        Self::SocketTcp(SocketTCP::default())
+    }
+}
+
+impl<'a, const SSL: bool> From<NewSocketHandler<'a, SSL>> for AnySocket<'a> {
+    fn from(s: NewSocketHandler<'a, SSL>) -> Self {
+        match SSL {
+            true => Self::SocketTls(SocketTLS::from_any(s.socket)),
+            false => Self::SocketTcp(SocketTCP::from_any(s.socket)),
+        }
+    }
+}
+
+impl<'a, const SSL: bool> TryFrom<AnySocket<'a>> for NewSocketHandler<'a, SSL> {
+    type Error = ();
+    fn try_from(s: AnySocket<'a>) -> Result<Self, ()> {
+        let is_ssl = matches!(s, AnySocket::SocketTls(_));
+        (is_ssl == SSL)
+            .then(|| Self::from_any(*s.socket()))
+            .ok_or(())
+    }
 }
 
 /// Stamp out `AnySocket::$m` as a two-arm forward to `NewSocketHandler<SSL>::$m`.
@@ -1026,12 +800,19 @@ macro_rules! any_socket_forward {
     )*};
 }
 
-impl AnySocket {
+impl<'a> AnySocket<'a> {
     #[inline]
-    pub fn socket(&self) -> &InternalSocket {
+    pub fn socket(&self) -> &InternalSocket<'a> {
         match self {
             AnySocket::SocketTcp(s) => &s.socket,
             AnySocket::SocketTls(s) => &s.socket,
+        }
+    }
+
+    pub fn as_tls(&self) -> Option<&SocketTLS<'a>> {
+        match self {
+            AnySocket::SocketTcp(_) => None,
+            AnySocket::SocketTls(s) => Some(s),
         }
     }
 
@@ -1041,6 +822,7 @@ impl AnySocket {
         fn is_established(&self) -> bool;
         fn close(&self, code: CloseCode);
         fn close_now(&self);
+        fn release_held_flight(&self);
         fn write(&self, data: &[u8]) -> i32;
         fn set_timeout(&self, seconds: c_uint);
         fn shutdown(&self);

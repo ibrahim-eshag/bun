@@ -1,27 +1,21 @@
+#![feature(core_io_borrowed_buf)]
 #![allow(non_snake_case, non_camel_case_types, non_upper_case_globals)]
 #![warn(unused_must_use)]
-use core::ffi::{c_char, c_void};
+use core::ffi::c_void;
 
-use bun_core::ZStr;
+use bun_core::{CStrRef, ZStr};
 
 // ──────────────────────────────────────────────────────────────────────────
 // Thin re-exports from uws_sys / runtime
 // ──────────────────────────────────────────────────────────────────────────
 // FFI types (`us_bun_verify_error_t`, `Opcode`, `SendStatus`, `SocketKind`,
-// `SocketGroup`, `ConnectResult`, listen-flag constants) are re-exported from
+// `SocketGroup`, `ConnectTarget`, listen-flag constants) are re-exported from
 // `bun_uws_sys` so this crate and `_sys` name the SAME `#[repr(C)]` types —
 // callers no longer shim-convert between two layout-identical structs.
-//
-// Safe raw-pointer wrappers (`NewSocketHandler`/`SocketTCP`/`SocketTLS`,
-// `InternalSocket`, `AnySocket`, `ConnectError`, `CloseKind`, owned
-// `SocketAddress`) stay defined here; `bun_uws_sys::socket` has lifetime-
-// bearing variants of the same names that are not yet reconciled.
 
-#[cfg(windows)]
-pub use bun_uws_sys::Timer;
 pub use bun_uws_sys::{
-    AnyWebSocket, BodyReaderMixin, ConnectingSocket, NewApp, RawWebSocket, Request,
-    WebSocketBehavior, us_socket_t, uws_res,
+    AnyWebSocket, BodyReaderMixin, ConnectingSocket, NewApp, Request, WebSocketBehavior,
+    WebSocketUpgradeContext, us_socket_t, uws_res,
 };
 
 /// `#[uws_callback]` — wraps a `&self`/`&mut self` method in an `extern "C"`
@@ -31,21 +25,14 @@ pub use bun_uws_sys::{
 /// hook, so no `catch_unwind` wrapper is emitted.
 pub use bun_jsc_macros::uws_callback;
 pub use bun_uws_sys::response::State;
-pub use bun_uws_sys::{h2 as H2, h3 as H3, quic, socket_transfer, udp, vtable};
+pub use bun_uws_sys::{h2 as H2, h3 as H3, quic, socket_group, socket_transfer, udp, vtable};
 pub type Socket = us_socket_t;
 
 /// Bare BoringSSL `SSL_CTX`. `SSL_CTX_up_ref`/`SSL_CTX_free` is the refcount;
 /// policy (verify mode, reneg limits) is encoded on the SSL_CTX itself via
-/// `us_ssl_ctx_from_options`, so there's no wrapper struct. `Option<*mut SslCtx>`
+/// `us_ssl_ctx_from_options`, so there's no wrapper struct. `Option<&SslCtx>`
 /// is what listen/connect/adopt take.
 pub type SslCtx = bun_boringssl::c::SSL_CTX;
-
-/// uWS C++ `WebSocketContext<SSL,true,UserData>*`. Only ever produced by the
-/// upgrade-handler thunk and round-tripped to `uws_res_upgrade`; Rust never
-/// dereferences it. Re-exported from `bun_uws_sys` so the trait
-/// `bun_uws_sys::web_socket::WebSocketUpgradeServer` and higher-tier callers
-/// (`bun_runtime::server`, `bake::dev_server`) all name the *same* opaque.
-pub use bun_uws_sys::WebSocketUpgradeContext;
 
 /// Recovers the concrete uWS response type from `*mut c_void` across the
 /// Rust→C++ boundary. Mirrors `UWSResponseKind` in headers-handwritten.h.
@@ -70,14 +57,15 @@ impl ResponseKind {
     }
 }
 
-pub use bun_uws_sys::web_socket::c::{SHARED_COMPRESSOR, SHARED_DECOMPRESSOR};
+pub use bun_uws_sys::web_socket::{
+    DEDICATED_COMPRESSOR_3KB, SHARED_COMPRESSOR, SHARED_DECOMPRESSOR,
+};
 pub const DEDICATED_DECOMPRESSOR_2KB: i32 = 11 << 8;
 pub const DEDICATED_DECOMPRESSOR_4KB: i32 = 12 << 8;
 pub const DEDICATED_DECOMPRESSOR_8KB: i32 = 13 << 8;
 pub const DEDICATED_DECOMPRESSOR_16KB: i32 = 14 << 8;
 pub const DEDICATED_DECOMPRESSOR_32KB: i32 = 15 << 8;
 pub const DEDICATED_DECOMPRESSOR: i32 = DEDICATED_DECOMPRESSOR_32KB;
-pub const DEDICATED_COMPRESSOR_3KB: i32 = 145;
 pub const DEDICATED_COMPRESSOR_4KB: i32 = 146;
 pub const DEDICATED_COMPRESSOR_8KB: i32 = 163;
 pub const DEDICATED_COMPRESSOR_16KB: i32 = 180;
@@ -109,22 +97,13 @@ pub struct SocketAddress {
 
 pub use bun_uws_sys::loop_::free_thread_loop;
 
-/// # Safety
-/// `filename` and `error_msg` must be valid NUL-terminated C strings.
 #[unsafe(no_mangle)]
-unsafe extern "C" fn BUN__warn__extra_ca_load_failed(
-    filename: *const c_char,
-    error_msg: *const c_char,
-) {
-    // SAFETY: caller contract guarantees valid NUL-terminated strings.
-    let filename = unsafe { bun_core::ffi::cstr(filename) };
-    // SAFETY: caller contract guarantees valid NUL-terminated strings.
-    let error_msg = unsafe { bun_core::ffi::cstr(error_msg) };
+extern "C" fn BUN__warn__extra_ca_load_failed(filename: CStrRef<'_>, error_msg: CStrRef<'_>) {
     // Node's wording: test-tls-env-bad-extra-ca.js matches on it.
     bun_core::pretty_errorln!(
         "Warning: Ignoring extra certs from `{}`, load failed: {}",
-        bstr::BStr::new(filename.to_bytes()),
-        bstr::BStr::new(error_msg.to_bytes()),
+        bstr::BStr::new(filename.to_cstr().to_bytes()),
+        bstr::BStr::new(error_msg.to_cstr().to_bytes()),
     );
     // stderr is buffered per thread: without this a Worker drops the line and the main thread holds it until exit.
     bun_core::Output::flush();
@@ -134,14 +113,12 @@ pub use bun_uws_sys::LIBUS_SOCKET_DESCRIPTOR;
 
 mod c {
     unsafe extern "C" {
-        // safe: no args; returns a process-static NUL-terminated cipher list.
-        pub(crate) safe fn us_get_default_ciphers() -> *const core::ffi::c_char;
+        pub(crate) safe fn us_get_default_ciphers() -> bun_core::CStrRef<'static>;
     }
 }
 
 pub fn get_default_ciphers() -> &'static ZStr {
-    // SAFETY: us_get_default_ciphers returns a static NUL-terminated string.
-    unsafe { ZStr::from_c_ptr(c::us_get_default_ciphers()) }
+    ZStr::from_cstr(c::us_get_default_ciphers().to_cstr())
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -152,13 +129,14 @@ pub use ssl_wrapper::check_server_identity;
 pub mod ssl_wrapper {
     use core::cell::{Cell, RefCell};
     use core::ffi::{c_char, c_int, c_long, c_void};
+    use core::mem::MaybeUninit;
     use core::ptr::NonNull;
-    use core::sync::atomic::{AtomicPtr, Ordering};
     use std::collections::VecDeque;
     use std::sync::OnceLock;
 
     use bun_boringssl::ServerIdentity;
     use bun_core::UnwrapOrOom;
+    use bun_core::vec::BorrowedBuf;
     use bun_ptr::{AliasableBox, CellExt as _};
 
     // Re-export the canonical BoringSSL FFI surface; the lower-tier crate now
@@ -168,10 +146,10 @@ pub mod ssl_wrapper {
             BIO, BIO_CTRL_FLUSH, BIO_METHOD, BIO_TYPE_SOURCE_SINK, BIO_clear_retry_flags,
             BIO_get_data, BIO_get_new_index, BIO_meth_new, BIO_meth_set_ctrl, BIO_meth_set_read,
             BIO_meth_set_write, BIO_new, BIO_set_data, BIO_set_init, BIO_set_retry_read,
-            ERR_clear_error, OwnedSslCtx, SSL, SSL_ERROR_PENDING_CERTIFICATE, SSL_ERROR_SSL,
-            SSL_ERROR_SYSCALL, SSL_ERROR_WANT_READ, SSL_ERROR_WANT_RENEGOTIATE,
+            ERR_clear_error, OwnedSsl, OwnedSslCtx, SSL, SSL_ERROR_PENDING_CERTIFICATE,
+            SSL_ERROR_SSL, SSL_ERROR_SYSCALL, SSL_ERROR_WANT_READ, SSL_ERROR_WANT_RENEGOTIATE,
             SSL_ERROR_WANT_WRITE, SSL_ERROR_ZERO_RETURN, SSL_RECEIVED_SHUTDOWN, SSL_do_handshake,
-            SSL_free, SSL_get_error, SSL_get_shutdown, SSL_get_verify_result, SSL_is_init_finished,
+            SSL_get_error, SSL_get_shutdown, SSL_get_verify_result, SSL_is_init_finished,
             SSL_pending, SSL_read, SSL_set_bio, SSL_shutdown, SSL_write,
         };
     }
@@ -202,7 +180,7 @@ pub mod ssl_wrapper {
     const BUFFER_SIZE: usize = 65536;
 
     /// Stack scratch of `SSL_read`.
-    type IoBuffer = bun_core::vec::UninitBuf<BUFFER_SIZE>;
+    type IoBuffer = [MaybeUninit<u8>; BUFFER_SIZE];
 
     /// A queue that empties with more capacity than this gives it back.
     const QUEUE_RETAIN_LIMIT: usize = 2 * BUFFER_SIZE;
@@ -225,7 +203,7 @@ pub mod ssl_wrapper {
         incoming: RefCell<VecDeque<u8>>,
     }
 
-    extern "C" fn bio_write(bio: *mut boring_sys::BIO, data: *const c_char, len: c_int) -> c_int {
+    extern "C" fn bio_write(bio: &boring_sys::BIO, data: *const c_char, len: c_int) -> c_int {
         let Ok(count) = usize::try_from(len) else {
             return -1;
         };
@@ -242,19 +220,16 @@ pub mod ssl_wrapper {
         len
     }
 
-    extern "C" fn bio_read(bio: *mut boring_sys::BIO, out: *mut c_char, len: c_int) -> c_int {
+    extern "C" fn bio_read(bio: &boring_sys::BIO, out: *mut c_char, len: c_int) -> c_int {
+        boring_sys::BIO_clear_retry_flags(bio);
         // SAFETY: as in `bio_write`.
-        let ciphertext = unsafe {
-            boring_sys::BIO_clear_retry_flags(bio);
-            &*boring_sys::BIO_get_data(bio).cast::<Ciphertext>()
-        };
+        let ciphertext = unsafe { &*boring_sys::BIO_get_data(bio).cast::<Ciphertext>() };
         let mut incoming = ciphertext.incoming.borrow_mut();
         // BoringSSL reads again for what lies past the point where the ring wraps.
         let (front, _) = incoming.as_slices();
         let count = front.len().min(usize::try_from(len).unwrap_or(0));
         if count == 0 {
-            // SAFETY: `bio` is live.
-            unsafe { boring_sys::BIO_set_retry_read(bio) };
+            boring_sys::BIO_set_retry_read(bio);
             return -1;
         }
         // SAFETY: BoringSSL passes `len` writable bytes of its own, and `count <= len`.
@@ -267,34 +242,27 @@ pub mod ssl_wrapper {
     }
 
     /// BoringSSL fails a flight whose `BIO_flush` reports 0.
-    extern "C" fn bio_ctrl(
-        _: *mut boring_sys::BIO,
-        cmd: c_int,
-        _: c_long,
-        _: *mut c_void,
-    ) -> c_long {
+    extern "C" fn bio_ctrl(_: &boring_sys::BIO, cmd: c_int, _: c_long, _: *mut c_void) -> c_long {
         c_long::from(cmd == boring_sys::BIO_CTRL_FLUSH)
     }
 
-    fn bio_method() -> *const boring_sys::BIO_METHOD {
-        static METHOD: OnceLock<AtomicPtr<boring_sys::BIO_METHOD>> = OnceLock::new();
-        METHOD
-            .get_or_init(|| {
-                // A type of its own: see `us_ssl_is_socket` in openssl.cpp.
-                let r#type = boring_sys::BIO_get_new_index() | boring_sys::BIO_TYPE_SOURCE_SINK;
-                // SAFETY: the name is static, and a null `method` does not get past the check.
-                unsafe {
-                    let method = boring_sys::BIO_meth_new(r#type, c"SSLWrapper".as_ptr());
-                    if method.is_null() {
-                        bun_core::out_of_memory();
-                    }
-                    boring_sys::BIO_meth_set_write(method, Some(bio_write));
-                    boring_sys::BIO_meth_set_read(method, Some(bio_read));
-                    boring_sys::BIO_meth_set_ctrl(method, Some(bio_ctrl));
-                    AtomicPtr::new(method)
+    fn bio_method() -> &'static boring_sys::BIO_METHOD {
+        static METHOD: OnceLock<&boring_sys::BIO_METHOD> = OnceLock::new();
+        METHOD.get_or_init(|| {
+            // A type of its own: see `us_ssl_is_socket` in openssl.cpp.
+            let r#type = boring_sys::BIO_get_new_index() | boring_sys::BIO_TYPE_SOURCE_SINK;
+            // SAFETY: the name is static, and a null `method` does not get past the check. It is never freed.
+            unsafe {
+                let method = boring_sys::BIO_meth_new(r#type, c"SSLWrapper".as_ptr());
+                if method.is_null() {
+                    bun_core::out_of_memory();
                 }
-            })
-            .load(Ordering::Relaxed)
+                boring_sys::BIO_meth_set_write(method, Some(bio_write));
+                boring_sys::BIO_meth_set_read(method, Some(bio_read));
+                boring_sys::BIO_meth_set_ctrl(method, Some(bio_ctrl));
+                &*method
+            }
+        })
     }
 
     /// `US_SSL_FATAL_ERROR_REASON_MAX` in openssl.cpp.
@@ -314,10 +282,12 @@ pub mod ssl_wrapper {
     }
 
     pub struct Inner {
+        /// First: it points at the rest of the box, so it drops before it.
+        owned_ssl: Cell<Option<boring_sys::OwnedSsl>>,
         /// Points to the `&mut dyn Handler` of `do_handshake` while BoringSSL runs under it.
         handler: Cell<*mut c_void>,
-        pub ssl: Cell<Option<NonNull<boring_sys::SSL>>>,
-        pub(crate) ctx: Cell<Option<boring_sys::OwnedSslCtx>>,
+        /// `owned_ssl`, until `deinit`.
+        ssl: Cell<Option<NonNull<boring_sys::SSL>>>,
         pub flags: Flags,
         is_read_shutdown: Cell<bool>,
         traffic: Cell<Traffic>,
@@ -479,29 +449,29 @@ pub mod ssl_wrapper {
     }
 
     impl SSLWrapper {
+        /// Drops `ctx`: the `SSL` holds a reference of its own.
         pub fn init_with_ctx(ctx: boring_sys::OwnedSslCtx, is_client: bool) -> Self {
             bun_boringssl::load();
-            // SAFETY: ctx is a live SSL_CTX, and `us_ssl_new` never returns null.
-            let ssl =
-                unsafe { NonNull::new_unchecked(us_ssl_new(ctx.as_ptr(), c_int::from(is_client))) };
-            // SAFETY: the method lives as long as the process; BIO_new returns null on OOM.
-            let bio = NonNull::new(unsafe { boring_sys::BIO_new(bio_method()) })
-                .unwrap_or_else(|| bun_core::out_of_memory());
+            let owned_ssl = us_ssl_new(&ctx, c_int::from(is_client));
+            let ssl = owned_ssl.as_non_null();
+            let bio =
+                boring_sys::BIO_new(bio_method()).unwrap_or_else(|| bun_core::out_of_memory());
+            drop(ctx);
 
             let flags = Flags::default();
             flags.set_is_client(is_client);
 
             let inner = AliasableBox::new(Inner {
+                owned_ssl: Cell::new(Some(owned_ssl)),
                 handler: Cell::new(core::ptr::null_mut()),
                 flags,
                 is_read_shutdown: Cell::new(false),
-                ctx: Cell::new(Some(ctx)),
                 ssl: Cell::new(Some(ssl)),
                 traffic: Cell::new(Traffic::Idle),
                 ciphertext: Ciphertext::default(),
             });
             let this = Self { inner };
-            // SAFETY: `ssl` and `bio` are live; the box outlives both, `deinit` frees `ssl` first. One BIO for both ends gives `ssl` its one reference.
+            // SAFETY: `ssl` and `bio` are live; the fields of the box outlive both. One BIO for both ends gives `ssl` its one reference.
             unsafe {
                 boring_sys::BIO_set_data(
                     bio.as_ptr(),
@@ -511,6 +481,11 @@ pub mod ssl_wrapper {
                 boring_sys::SSL_set_bio(ssl.as_ptr(), bio.as_ptr(), bio.as_ptr());
             };
             this
+        }
+
+        /// `None` after `deinit`.
+        pub fn ssl(&self) -> Option<NonNull<boring_sys::SSL>> {
+            self.ssl.get()
         }
 
         /// As in `us_socket_adopt_tls`, a server's own `requestCert` / `rejectUnauthorized` replace the mode of the shared `SSL_CTX`. No-op for clients.
@@ -549,23 +524,20 @@ pub mod ssl_wrapper {
             }
         }
 
-        extern "C" fn server_identity(inner: *mut c_void, ssl: *mut boring_sys::SSL) -> c_int {
+        extern "C" fn server_identity(inner: *mut c_void, ssl: &mut boring_sys::SSL) -> c_int {
             // SAFETY: openssl.cpp passes the box `enable_server_identity_check` gave it.
             let this = unsafe { &*inner.cast::<Inner>() };
             this.handler.with_taken(|handler| {
                 // SAFETY: `do_handshake` stores the address of its argument for as long as it is inside
-                // BoringSSL and does not use it. The cell is empty while this borrow is live. `ssl` is live.
-                unsafe {
-                    (handler.cast::<&mut dyn Handler>().as_mut())
-                        .map_or(ServerIdentity::Unchecked, |h| h.server_identity(&mut *ssl))
-                }
+                // BoringSSL and does not use it. The cell is empty while this borrow is live.
+                unsafe { handler.cast::<&mut dyn Handler>().as_mut() }
+                    .map_or(ServerIdentity::Unchecked, |h| h.server_identity(ssl))
             }) as c_int
         }
 
         fn ssl_ref(&self) -> Option<&boring_sys::SSL> {
-            self.ssl
-                .get()
-                .map(|ssl| boring_sys::SSL::opaque_ref(ssl.as_ptr()))
+            // SAFETY: live until `deinit`, or the end of the pass that calls it.
+            self.ssl.get().map(|ssl| unsafe { ssl.as_ref() })
         }
 
         pub fn start(&self, handler: &mut dyn Handler) {
@@ -663,7 +635,7 @@ pub mod ssl_wrapper {
             self.flags.set_sent_ssl_shutdown(ret >= 0);
             if ret < 0 {
                 // SAFETY: ssl is still valid.
-                let err = unsafe { boring_sys::SSL_get_error(ssl.as_ptr(), ret) };
+                let err = boring_sys::SSL_get_error(unsafe { ssl.as_ref() }, ret);
                 boring_sys::ERR_clear_error();
 
                 if err == boring_sys::SSL_ERROR_SSL || err == boring_sys::SSL_ERROR_SYSCALL {
@@ -794,7 +766,7 @@ pub mod ssl_wrapper {
                     continue;
                 }
                 // SAFETY: ssl is still valid.
-                let err = unsafe { boring_sys::SSL_get_error(ssl.as_ptr(), written) };
+                let err = boring_sys::SSL_get_error(unsafe { ssl.as_ref() }, written);
                 boring_sys::ERR_clear_error();
                 let retry = match err {
                     boring_sys::SSL_ERROR_WANT_READ => WriteDataError::WantRead,
@@ -821,18 +793,10 @@ pub mod ssl_wrapper {
 
         pub fn deinit(&self) {
             self.flags.set_closed_notified(true);
-            let ssl = self.ssl.take();
+            self.ssl.set(None);
             // A running pass can have BoringSSL on the stack (ALPNCallback): `handle_traffic` frees it.
             if self.traffic.get() == Traffic::Idle {
-                Self::free(ssl);
-            }
-            self.ctx.set(None);
-        }
-
-        fn free(ssl: Option<NonNull<boring_sys::SSL>>) {
-            if let Some(ssl) = ssl {
-                // SAFETY: ssl was created by SSL_new and the caller took it out of `self.ssl`; SSL_free also frees its BIO.
-                unsafe { boring_sys::SSL_free(ssl.as_ptr()) };
+                self.owned_ssl.set(None);
             }
         }
 
@@ -905,38 +869,27 @@ pub mod ssl_wrapper {
         }
 
         /// BoringSSL verifies only in the first handshake, which only this call drives.
-        fn do_handshake(
-            &self,
-            ssl: NonNull<boring_sys::SSL>,
-            mut handler: &mut dyn Handler,
-        ) -> c_int {
+        fn do_handshake(&self, ssl: &boring_sys::SSL, mut handler: &mut dyn Handler) -> c_int {
             self.handler.set((&raw mut handler).cast());
-            // SAFETY: ssl is a live SSL*.
-            let result = unsafe { boring_sys::SSL_do_handshake(ssl.as_ptr()) };
+            // SAFETY: `handle_traffic` runs one pass at a time, so this is not inside another.
+            let result = unsafe { boring_sys::SSL_do_handshake(ssl) };
             self.handler.set(core::ptr::null_mut());
             result
         }
 
         /// Update the handshake state. Returns true if we can call handle_reading.
-        fn update_handshake_state(&self, handler: &mut dyn Handler) -> bool {
+        fn update_handshake_state(&self, ssl: &boring_sys::SSL, handler: &mut dyn Handler) -> bool {
             if self.flags.closed_notified() {
                 return false;
             }
-            let Some(ssl) = self.ssl.get() else {
-                return false;
-            };
 
-            // SAFETY: ssl is a live SSL*.
-            if unsafe { boring_sys::SSL_is_init_finished(ssl.as_ptr()) } != 0 {
+            if boring_sys::SSL_is_init_finished(ssl) != 0 {
                 // handshake already completed nothing to do here
                 debug_assert!(
                     self.flags.handshake_state() != HandshakeState::HandshakePending,
                     "the initial handshake completed outside update_handshake_state, unreported"
                 );
-                // SAFETY: ssl is a live SSL*.
-                if (unsafe { boring_sys::SSL_get_shutdown(ssl.as_ptr()) }
-                    & boring_sys::SSL_RECEIVED_SHUTDOWN)
-                    != 0
+                if boring_sys::SSL_get_shutdown(ssl) & boring_sys::SSL_RECEIVED_SHUTDOWN != 0
                     && !self.flags.half_open()
                 {
                     // we received a shutdown
@@ -961,18 +914,17 @@ pub mod ssl_wrapper {
             // fail. All output queued since that verdict is the flight that
             // carries the client certificate. TLS 1.2 queues it before the
             // server's Finished, so `on_handshake` would be too late to stop it.
-            if us_ssl_inline_reject_tripped(boring_sys::SSL::opaque_ref(ssl.as_ptr())) != 0 {
+            if us_ssl_inline_reject_tripped(ssl) != 0 {
                 self.abandon_handshake(handler, HandshakeOutcome::InlineRejected);
                 return false;
             }
-            if us_ssl_sni_refused(boring_sys::SSL::opaque_ref(ssl.as_ptr())) != 0 {
+            if us_ssl_sni_refused(ssl) != 0 {
                 self.abandon_handshake(handler, HandshakeOutcome::PeerClosed);
                 return false;
             }
 
             if result <= 0 {
-                // SAFETY: ssl is still valid.
-                let err = unsafe { boring_sys::SSL_get_error(ssl.as_ptr(), result) };
+                let err = boring_sys::SSL_get_error(ssl, result);
                 let is_fatal =
                     err == boring_sys::SSL_ERROR_SSL || err == boring_sys::SSL_ERROR_SYSCALL;
                 let mut reason_buf = [0u8; FATAL_ERROR_REASON_MAX];
@@ -1053,10 +1005,10 @@ pub mod ssl_wrapper {
         /// read data.
         fn handle_end_of_renegotiation(&self, handler: &mut dyn Handler) {
             if self.is_renegotiating()
-                && (self.ssl.get().is_none()
-                    // SAFETY: ssl is Some and live in this branch.
-                    || unsafe { boring_sys::SSL_is_init_finished(self.ssl.get().unwrap().as_ptr()) }
-                        != 0)
+                && self.ssl.get().is_none_or(|ssl| {
+                    // SAFETY: ssl is a live SSL*.
+                    boring_sys::SSL_is_init_finished(unsafe { ssl.as_ref() }) != 0
+                })
             {
                 // renegotiation ended successfully call on_handshake
                 self.flags
@@ -1066,30 +1018,38 @@ pub mod ssl_wrapper {
         }
 
         /// Handle reading data. Returns true if we can call handle_writing.
-        fn handle_reading(&self, handler: &mut dyn Handler, buffer: &mut IoBuffer) -> bool {
-            let mut read: usize = 0;
+        fn handle_reading(
+            &self,
+            ssl: &boring_sys::SSL,
+            handler: &mut dyn Handler,
+            buffer: &mut IoBuffer,
+        ) -> bool {
+            let mut buffer = BorrowedBuf::from(&mut buffer[..]);
 
             // read data from the input BIO
             loop {
                 log!("handleReading");
-                let Some(ssl) = self.ssl.get() else {
+                if self.ssl.get().is_none() {
                     return false;
-                };
+                }
 
-                // SAFETY: write-only view of the unfilled tail; SSL_read only stores into it.
-                let available = unsafe { &mut buffer.as_bytes_mut()[read..] };
-                // SAFETY: ssl is a live SSL*; available is a valid mutable slice.
+                let mut available = buffer.unfilled();
+                // SAFETY: `handle_traffic` runs one pass at a time. SSL_read writes at most the number
+                // of bytes it is given, and a positive result is how many it wrote.
                 let just_read = unsafe {
-                    boring_sys::SSL_read(
-                        ssl.as_ptr(),
-                        available.as_mut_ptr().cast::<c_void>(),
-                        c_int::try_from(available.len()).expect("int cast"),
-                    )
+                    let just_read = boring_sys::SSL_read(
+                        ssl,
+                        available.as_mut().as_mut_ptr().cast::<c_void>(),
+                        c_int::try_from(available.capacity()).expect("int cast"),
+                    );
+                    if just_read > 0 {
+                        available.advance(just_read as usize);
+                    }
+                    just_read
                 };
                 log!("just read {}", just_read);
                 if just_read <= 0 {
-                    // SAFETY: ssl is still valid.
-                    let err = unsafe { boring_sys::SSL_get_error(ssl.as_ptr(), just_read) };
+                    let err = boring_sys::SSL_get_error(ssl, just_read);
 
                     if err != boring_sys::SSL_ERROR_WANT_READ
                         && err != boring_sys::SSL_ERROR_WANT_WRITE
@@ -1097,7 +1057,7 @@ pub mod ssl_wrapper {
                         let mut is_fatal = err == boring_sys::SSL_ERROR_SSL
                             || err == boring_sys::SSL_ERROR_SYSCALL;
                         if err == boring_sys::SSL_ERROR_WANT_RENEGOTIATE {
-                            if us_ssl_renegotiate(boring_sys::SSL::opaque_ref(ssl.as_ptr())) != 0 {
+                            if us_ssl_renegotiate(ssl) != 0 {
                                 self.flags.set_handshake_state(
                                     HandshakeState::HandshakeRenegotiationPending,
                                 );
@@ -1125,8 +1085,7 @@ pub mod ssl_wrapper {
                                 .set_handshake_state(HandshakeState::HandshakeCompleted);
                         }
 
-                        // SAFETY: the SSL_read calls above wrote `[0..read]` contiguously.
-                        if !self.dispatch_read(handler, unsafe { buffer.filled(read) }) {
+                        if !self.dispatch_read(handler, buffer.filled()) {
                             return false;
                         }
                         if err == boring_sys::SSL_ERROR_ZERO_RETURN {
@@ -1171,22 +1130,19 @@ pub mod ssl_wrapper {
                     self.handle_end_of_renegotiation(handler);
                 }
 
-                read += usize::try_from(just_read).expect("int cast");
-                if read == BUFFER_SIZE {
+                if buffer.len() == BUFFER_SIZE {
                     log!(
                         "triggering data callback (read {}) and resetting read buffer",
-                        read
+                        buffer.len()
                     );
                     // we filled the buffer
-                    // SAFETY: the SSL_read calls above wrote `[0..read]` contiguously.
-                    if !self.dispatch_read(handler, unsafe { buffer.filled(read) }) {
+                    if !self.dispatch_read(handler, buffer.filled()) {
                         return false;
                     }
-                    read = 0;
+                    buffer.clear();
                 }
             }
-            // SAFETY: the SSL_read calls above wrote `[0..read]` contiguously.
-            self.dispatch_read(handler, unsafe { buffer.filled(read) })
+            self.dispatch_read(handler, buffer.filled())
         }
 
         /// Wire order: what `SSL_read` parked came before these bytes. False once a callback closed the wrapper.
@@ -1235,36 +1191,37 @@ pub mod ssl_wrapper {
                 self.traffic.set(Traffic::RerunRequested);
                 return;
             }
-            let ssl = self.ssl.get();
+            let Some(ssl) = self.ssl.get() else { return };
             loop {
                 self.traffic.set(Traffic::Running);
-                self.traffic_pass(handler);
+                // SAFETY: `deinit` does not free it while `traffic` is not `Idle`.
+                self.traffic_pass(unsafe { ssl.as_ref() }, handler);
                 if self.traffic.get() != Traffic::RerunRequested {
                     break;
                 }
             }
             self.traffic.set(Traffic::Idle);
             if self.ssl.get().is_none() {
-                Self::free(ssl);
+                self.owned_ssl.set(None);
             }
         }
 
         /// Not inlined: a call that re-enters `handle_traffic` would pay for the 64 KiB frame.
         #[inline(never)]
-        fn traffic_pass(&self, handler: &mut dyn Handler) {
+        fn traffic_pass(&self, ssl: &boring_sys::SSL, handler: &mut dyn Handler) {
             // always handle the handshake first
-            if self.update_handshake_state(handler) {
+            if self.update_handshake_state(ssl, handler) {
                 // send what the handshake queued first
                 self.handle_writing(handler);
 
                 // PERF: 64KiB on-stack array — verify stack-size headroom.
-                let mut buffer = IoBuffer::uninit();
+                let mut buffer = [const { MaybeUninit::uninit() }; BUFFER_SIZE];
                 // drain the incoming queue in loop, because read can trigger writing and vice versa
                 // Once a callback re-entered, the next pass takes over: the bytes it fed in
                 // may belong to the handshake, which only update_handshake_state reports.
                 while self.traffic.get() == Traffic::Running
                     && self.has_pending_read()
-                    && self.handle_reading(handler, &mut buffer)
+                    && self.handle_reading(ssl, handler, &mut buffer)
                 {
                     // read data can trigger writing so we need to handle it
                     self.handle_writing(handler);
@@ -1291,22 +1248,16 @@ pub mod ssl_wrapper {
         fn flush_pending_events(&self) {
             debug_assert!(self.traffic.get() != Traffic::Idle);
             if let Some(ssl) = self.ssl_ref().filter(|_| !self.flags.closed_notified()) {
-                us_ssl_flush_pending_events(ssl);
+                // SAFETY: inside a pass, see above.
+                unsafe { us_ssl_flush_pending_events(ssl) };
             }
-        }
-    }
-
-    impl Drop for SSLWrapper {
-        fn drop(&mut self) {
-            Self::free(self.ssl.take());
         }
     }
 
     /// The name check after the handshake. The verify step's verdict stands when it gave one.
     pub fn check_server_identity(ssl: &mut boring_sys::SSL, host: &[u8]) -> bool {
         if us_ssl_identity_checked(ssl) != 0 {
-            // SAFETY: `ssl` is live.
-            return unsafe { boring_sys::SSL_get_verify_result(ssl) } == 0;
+            return boring_sys::SSL_get_verify_result(ssl) == 0;
         }
         bun_boringssl::check_server_identity(ssl, host)
     }
@@ -1316,10 +1267,10 @@ pub mod ssl_wrapper {
 // Loop / InternalLoopData
 // ═══════════════════════════════════════════════════════════════════════════
 // Mirrors `struct us_internal_loop_data_t` (packages/bun-usockets/src/internal/
-// loop_data.h) and `struct us_loop_t` (epoll_kqueue.h / libuv.h). Re-exported
+// loop_data.h) and `struct us_loop_t` (epoll_kqueue.h / iocp.h). Re-exported
 // from bun_uws_sys so `bun_uws::Loop` and `bun_uws_sys::Loop` are the same
 // type (bun_io's EventLoopCtxVTable is typed against the uws_sys version).
-pub use bun_uws_sys::loop_::{LoopHandler, us_wakeup_loop};
+pub use bun_uws_sys::loop_::{LoopHandler, us_internal_free_closed_sockets, us_wakeup_loop};
 pub use bun_uws_sys::{InternalLoopData, Loop, NOW_NS_UNKNOWN, ThreadLoop};
 
 /// Extension methods on the re-exported `bun_uws_sys::InternalLoopData` for the
@@ -1347,7 +1298,10 @@ impl InternalLoopDataExt for InternalLoopData {
 // definition forced callers (e.g. `socket_body.rs` start_tls) to
 // `.cast::<bun_uws_sys::SocketGroup>()` between two layout-identical types.
 
-pub use bun_uws_sys::{ConnectResult, SocketGroup};
+pub use bun_uws_sys::{
+    AnySocketCell, ConnectTarget, InitializedGroup, ListenTarget, SocketCell, SocketGroup,
+    SocketOwner, SocketOwnerRef, SocketWithOwner, UnownedSocket,
+};
 
 // ═══════════════════════════════════════════════════════════════════════════
 // SocketContext::BunSocketContextOptions
@@ -1366,19 +1320,15 @@ pub use SocketContext as socket_context;
 /// C-name alias for `SocketContext::BunSocketContextOptions` — what
 /// `SSLConfig.asUSockets()` produces and `us_ssl_ctx_from_options` consumes.
 /// Higher tiers (http, runtime/socket) reference it under the C struct name.
-pub type us_bun_socket_context_options_t = SocketContext::BunSocketContextOptions;
+pub type us_bun_socket_context_options_t<'a> = SocketContext::BunSocketContextOptions<'a>;
 
 // ═══════════════════════════════════════════════════════════════════════════
-// SocketKind (a.k.a. DispatchKind) / CloseKind
+// SocketKind / CloseKind
 // ═══════════════════════════════════════════════════════════════════════════
 
 /// Re-exported from `bun_uws_sys` so dispatch tables in both crates agree on
 /// one `#[repr(u8)]` enum.
 pub use bun_uws_sys::SocketKind;
-
-/// Alias used by some callers (`websocket_client`, `sql_jsc`) that named
-/// the dispatch tag `DispatchKind`. Same enum.
-pub type DispatchKind = SocketKind;
 
 pub use bun_uws_sys::CloseCode;
 pub use bun_uws_sys::QueuedInput;
@@ -1395,45 +1345,9 @@ pub type CloseKind = CloseCode;
 // here again; an earlier "thin placeholder" that grew full bodies has been
 // deleted.
 pub use bun_uws_sys::socket::{
-    AnySocket, ConnectError, InternalSocket, NewSocketHandler, SocketHandler, SocketTCP, SocketTLS,
-    Transport, TransportHandle,
+    AnySocket, InternalSocket, NewSocketHandler, SocketHandler, SocketTCP, SocketTLS, Transport,
+    TransportHandle,
 };
-
-/// Runtime-tagged TCP/TLS socket with a `None` arm for the "no active socket"
-/// state. Used by `WebSocketProxyTunnel`, whose socket may be either transport and
-/// may be detached. Distinct from [`AnySocket`] which has no `None` variant.
-#[derive(Clone, Copy)]
-pub enum MaybeAnySocket {
-    Tcp(SocketTCP),
-    Ssl(SocketTLS),
-    None,
-}
-
-impl MaybeAnySocket {
-    /// Convert a const-generic `NewSocketHandler<IS_SSL>` to the runtime-tagged
-    /// enum. `NewSocketHandler<true>` and `<false>` are layout-identical
-    /// (`#[derive(Copy)]` over a single `InternalSocket` field); only the const
-    /// generic differs.
-    #[inline]
-    pub fn from_generic<const IS_SSL: bool>(socket: NewSocketHandler<IS_SSL>) -> Self {
-        // `assume_ssl`/`assume_tcp` are safe field moves with a matching
-        // `debug_assert!(SSL)` — the const generic only gates `get_native_handle`.
-        if IS_SSL {
-            MaybeAnySocket::Ssl(socket.assume_ssl())
-        } else {
-            MaybeAnySocket::Tcp(socket.assume_tcp())
-        }
-    }
-
-    #[inline]
-    pub fn write(&self, data: &[u8]) -> i32 {
-        match self {
-            MaybeAnySocket::Tcp(s) => s.write(data),
-            MaybeAnySocket::Ssl(s) => s.write(data),
-            MaybeAnySocket::None => 0,
-        }
-    }
-}
 
 // ═══════════════════════════════════════════════════════════════════════════
 // AnyRequest / AnyResponse

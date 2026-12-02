@@ -24,8 +24,6 @@ pub enum Error {
     SyntaxError,
     #[error("JSError")]
     JSError,
-    #[error("FailedToOpenSocket")]
-    FailedToOpenSocket,
     #[error("InvalidPath")]
     InvalidPath,
     #[error("failed to parse multipart data")]
@@ -46,10 +44,6 @@ pub enum Error {
     InvalidValue,
     #[error("ConnectionFailed")]
     ConnectionFailed,
-    #[error("FailedToInitPipe")]
-    FailedToInitPipe,
-    #[error("FailedToBindPipe")]
-    FailedToBindPipe,
     #[error("HTTPForbidden")]
     HTTPForbidden,
     #[error("ExampleNotFound")]
@@ -241,13 +235,6 @@ impl From<bun_sys::Error> for Error {
     }
 }
 
-impl From<bun_uws::ConnectError> for Error {
-    #[inline]
-    fn from(_: bun_uws::ConnectError) -> Self {
-        Self::FailedToOpenSocket
-    }
-}
-
 impl From<bun_archive::Error> for Error {
     fn from(e: bun_archive::Error) -> Self {
         match e {
@@ -323,7 +310,6 @@ impl Error {
             Self::SnapshotInConcurrentGroup => "SnapshotInConcurrentGroup",
             Self::SyntaxError => "SyntaxError",
             Self::JSError => "JSError",
-            Self::FailedToOpenSocket => "FailedToOpenSocket",
             Self::InvalidPath => "InvalidPath",
             Self::FailedToParseMultipartData => "failed to parse multipart data",
             Self::BoundaryIsTooLong => "boundary is too long",
@@ -334,8 +320,6 @@ impl Error {
             Self::TooSmall => "TooSmall",
             Self::InvalidValue => "InvalidValue",
             Self::ConnectionFailed => "ConnectionFailed",
-            Self::FailedToInitPipe => "FailedToInitPipe",
-            Self::FailedToBindPipe => "FailedToBindPipe",
             Self::HTTPForbidden => "HTTPForbidden",
             Self::ExampleNotFound => "ExampleNotFound",
             Self::GitHubRepositoryNotFound => "GitHubRepositoryNotFound",

@@ -308,7 +308,23 @@ const functionsOfDefaultLoaders = functionsIn("builtins/CommonJS", "requireESMFr
 
 const streamedModuleFunctions = functionsIn("builtins/WasmStreaming", "consumeStream");
 
+const moduleLoaderFunctions = functionsIn(
+  "builtins/CommonJS",
+  "internalRequire",
+  "loadEsmIntoCjs",
+  "overridableRequire",
+  "require",
+  "requireESM",
+);
+
+// A module of the library that they have mocked is required of the loader.
+const mocksOfModules = [
+  "bun:test.mock.module",
+  ...["jest", "vi"].flatMap(api => [`bun:test.${api}.mock`, `bun:test.${api}.doMock`]),
+];
+
 const calledFunctionsByPath: Readonly<Record<b.BuiltinPath, readonly b.CalledFunctionSpec[]>> = {
+  ...Object.fromEntries(mocksOfModules.map(path => [path, moduleLoaderFunctions])),
   "%ModuleObject%.children": moduleChildrenFunctions,
   "%ModuleObject%.parent": moduleChildrenFunctions,
   "%ModuleRequire%.cache": requireCacheFunctions,
@@ -729,9 +745,8 @@ const nativeCalls = [
         onBehalfOf: directStreamReaders,
         calls: queuedByNativeCode(flushesDirectStreamCell, b.undefined, b.nativeMemory),
       },
-      { file: "src/runtime/ipc.rs", caller: "abort_unsent", onBehalfOf: channelUsers },
+      { file: "src/runtime/ipc.rs", caller: "call_back", onBehalfOf: channelUsers },
       { file: "src/runtime/ipc.rs", caller: "call_next_tick", times: 2, onBehalfOf: channelUsers },
-      { file: "src/runtime/ipc.rs", caller: "complete", onBehalfOf: channelUsers },
       { file: "src/runtime/ipc.rs", caller: "on_ack_nack", onBehalfOf: channelUsers },
       {
         file: "src/runtime/ipc_host.rs",
@@ -1074,14 +1089,7 @@ export default b.declarations(
     namesOfMethodsCallingLoads: [customInspect],
     // The object behind `require.cache` prints a copy of itself.
     functionsLayingSuchMethods: functionsIn("builtins/CompiledCommonJS", "createRequireCacheOverCompiledProgram"),
-    moduleLoaderFunctions: functionsIn(
-      "builtins/CommonJS",
-      "internalRequire",
-      "loadEsmIntoCjs",
-      "overridableRequire",
-      "require",
-      "requireESM",
-    ),
+    moduleLoaderFunctions,
   }),
   b.excluded("builtins/Bake", "renderRoutesForProdStatic"),
   b.excluded("builtins/CommonJS", "createRequireCache"),
